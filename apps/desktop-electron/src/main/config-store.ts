@@ -43,6 +43,38 @@ function toPublicDevice(stored: StoredPairedDevice): PairedDevice {
   return pub;
 }
 
+function cloneConfig(data: ConfigFile): ConfigFile {
+  return {
+    schemaVersion: data.schemaVersion,
+    port: data.port,
+    pairedDevices: data.pairedDevices.map((d) => ({ ...d })),
+    favoriteFolders: [...data.favoriteFolders],
+    externalNotesFolder: data.externalNotesFolder,
+    fullscreenHide: data.fullscreenHide,
+  };
+}
+
+function preserveNewerLastSeen(
+  currentDevices: StoredPairedDevice[],
+  nextDevices: StoredPairedDevice[],
+): void {
+  const lastSeenById = new Map<string, string>();
+  for (const device of currentDevices) {
+    if (device.lastSeenAt !== undefined) {
+      lastSeenById.set(device.id, device.lastSeenAt);
+    }
+  }
+  for (const device of nextDevices) {
+    const currentLastSeen = lastSeenById.get(device.id);
+    if (
+      currentLastSeen !== undefined &&
+      (device.lastSeenAt === undefined || currentLastSeen > device.lastSeenAt)
+    ) {
+      device.lastSeenAt = currentLastSeen;
+    }
+  }
+}
+
 async function readValidConfig(
   filePath: string,
 ): Promise<{ config: ConfigFile; raw: string } | null> {
@@ -84,20 +116,21 @@ export class ConfigStore {
 
     const backup = await readValidConfig(this.backupPath);
     if (backup !== null) {
-      this.data = backup.config;
       // Restore primary from valid backup without overwriting config.json.bak.
       await atomicWriteFile(
         this.configPath,
-        `${JSON.stringify(this.data, null, 2)}\n`,
+        `${JSON.stringify(backup.config, null, 2)}\n`,
       );
+      this.data = backup.config;
       return;
     }
 
-    this.data = ConfigFileSchema.parse({});
+    const defaults = ConfigFileSchema.parse({});
     await atomicWriteFile(
       this.configPath,
-      `${JSON.stringify(this.data, null, 2)}\n`,
+      `${JSON.stringify(defaults, null, 2)}\n`,
     );
+    this.data = defaults;
   }
 
   getConfig(): PublicConfig {
@@ -136,20 +169,23 @@ export class ConfigStore {
     const validatedType = DeviceTypeSchema.parse(type);
     const validatedEdge = DeviceEdgeSchema.parse(edge);
 
-    const token = crypto.randomBytes(32).toString('base64url');
-    const stored: StoredPairedDevice = {
-      id: crypto.randomUUID(),
-      name: trimmedName,
-      type: validatedType,
-      edge: validatedEdge,
-      pairedAt: new Date().toISOString(),
-      tokenHash: hashToken(token).toString('hex'),
-    };
+    return this.mutate((draft) => {
+      const token = crypto.randomBytes(32).toString('base64url');
+      const stored: StoredPairedDevice = {
+        id: crypto.randomUUID(),
+        name: trimmedName,
+        type: validatedType,
+        edge: validatedEdge,
+        pairedAt: new Date().toISOString(),
+        tokenHash: hashToken(token).toString('hex'),
+      };
 
-    this.data.pairedDevices.push(stored);
-    await this.save();
-
-    return { device: toPublicDevice(stored), token };
+      draft.pairedDevices.push(stored);
+      return {
+        result: { device: toPublicDevice(stored), token },
+        changed: true,
+      };
+    });
   }
 
   verifyToken(token: string): PairedDevice | null {
@@ -182,23 +218,25 @@ export class ConfigStore {
     edge: DeviceEdge,
   ): Promise<PairedDevice> {
     const validatedEdge = DeviceEdgeSchema.parse(edge);
-    const target = this.data.pairedDevices.find((d) => d.id === deviceId);
-    if (target === undefined) {
-      throw new Error(`Paired device not found: ${deviceId}`);
-    }
-    target.edge = validatedEdge;
-    await this.save();
-    return toPublicDevice(target);
+    return this.mutate((draft) => {
+      const target = draft.pairedDevices.find((d) => d.id === deviceId);
+      if (target === undefined) {
+        throw new Error(`Paired device not found: ${deviceId}`);
+      }
+      target.edge = validatedEdge;
+      return { result: toPublicDevice(target), changed: true };
+    });
   }
 
   async unpairDevice(deviceId: string): Promise<boolean> {
-    const index = this.data.pairedDevices.findIndex((d) => d.id === deviceId);
-    if (index === -1) {
-      return false;
-    }
-    this.data.pairedDevices.splice(index, 1);
-    await this.save();
-    return true;
+    return this.mutate((draft) => {
+      const index = draft.pairedDevices.findIndex((d) => d.id === deviceId);
+      if (index === -1) {
+        return { result: false, changed: false };
+      }
+      draft.pairedDevices.splice(index, 1);
+      return { result: true, changed: true };
+    });
   }
 
   async setFavoriteFolders(dirs: string[]): Promise<string[]> {
@@ -212,39 +250,64 @@ export class ConfigStore {
       seen.add(trimmed);
       cleaned.push(trimmed);
     }
-    this.data.favoriteFolders = cleaned;
-    await this.save();
-    return [...this.data.favoriteFolders];
+    return this.mutate((draft) => {
+      draft.favoriteFolders = cleaned;
+      return { result: [...draft.favoriteFolders], changed: true };
+    });
   }
 
   async setExternalNotesFolder(dir: string | null): Promise<void> {
-    this.data.externalNotesFolder = dir === null ? null : dir.trim() || null;
-    await this.save();
+    const normalized = dir === null ? null : dir.trim() || null;
+    await this.mutate((draft) => {
+      draft.externalNotesFolder = normalized;
+      return { result: undefined, changed: true };
+    });
   }
 
   async setFullscreenHide(enabled: boolean): Promise<void> {
-    this.data.fullscreenHide = Boolean(enabled);
-    await this.save();
+    const normalized = Boolean(enabled);
+    await this.mutate((draft) => {
+      draft.fullscreenHide = normalized;
+      return { result: undefined, changed: true };
+    });
   }
 
   async setPort(port: number): Promise<void> {
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       throw new RangeError(`Port must be an integer between 1 and 65535, got ${port}`);
     }
-    this.data.port = port;
-    await this.save();
+    await this.mutate((draft) => {
+      draft.port = port;
+      return { result: undefined, changed: true };
+    });
   }
 
-  private save(): Promise<void> {
-    const snapshot = `${JSON.stringify(this.data, null, 2)}\n`;
+  private mutate<T>(
+    updater: (draft: ConfigFile) => { result: T; changed: boolean },
+  ): Promise<T> {
     const next = this.saveChain.then(async () => {
+      const draft = cloneConfig(this.data);
+      const { result, changed } = updater(draft);
+      if (!changed) {
+        return result;
+      }
+
+      const snapshot = `${JSON.stringify(draft, null, 2)}\n`;
       const existing = await readValidConfig(this.configPath);
       if (existing !== null) {
         await atomicWriteFile(this.backupPath, existing.raw);
       }
       await atomicWriteFile(this.configPath, snapshot);
+
+      preserveNewerLastSeen(this.data.pairedDevices, draft.pairedDevices);
+      this.data = draft;
+      return result;
     });
-    this.saveChain = next.catch(() => {});
+
+    this.saveChain = next.then(
+      () => {},
+      () => {},
+    );
     return next;
   }
 }

@@ -154,4 +154,42 @@ describe('ConfigStore & AppPaths', () => {
     expect(cfg.fullscreenHide).toBe(true);
     expect(cfg.port).toBe(48000);
   });
+
+  it('leaves in-memory state unchanged when atomic save fails and does not leak failed writes into later saves', async () => {
+    const store = new ConfigStore(configPath);
+    await store.load();
+
+    const { device, token } = await store.addPairedDevice('Stable Phone', 'phone', 'left');
+    const beforeSnapshot = store.getConfig();
+
+    // Force atomicWriteFile rename to fail by replacing config.json with a directory.
+    await fs.rm(configPath, { force: true });
+    await fs.mkdir(configPath);
+
+    await expect(store.addPairedDevice('Ghost Phone', 'phone', 'right')).rejects.toThrow();
+    await expect(store.unpairDevice(device.id)).rejects.toThrow();
+    await expect(store.updateDeviceEdge(device.id, 'top')).rejects.toThrow();
+    await expect(store.setPort(49000)).rejects.toThrow();
+    await expect(store.setFavoriteFolders(['C:\\Unsaved'])).rejects.toThrow();
+    await expect(store.setExternalNotesFolder('C:\\UnsavedNotes')).rejects.toThrow();
+    await expect(store.setFullscreenHide(true)).rejects.toThrow();
+
+    expect(store.getConfig()).toEqual(beforeSnapshot);
+    expect(store.verifyToken(token)?.id).toBe(device.id);
+
+    // Clear the obstacle and confirm a subsequent save persists only valid state (no Ghost Phone).
+    await fs.rmdir(configPath);
+    await store.setPort(48001);
+
+    const reloaded = new ConfigStore(configPath);
+    await reloaded.load();
+    expect(reloaded.getConfig().port).toBe(48001);
+    expect(reloaded.getConfig().pairedDevices).toHaveLength(1);
+    expect(reloaded.getConfig().pairedDevices[0]?.id).toBe(device.id);
+    expect(reloaded.getConfig().pairedDevices[0]?.edge).toBe('left');
+    expect(reloaded.getConfig().favoriteFolders).toEqual([]);
+    expect(reloaded.getConfig().externalNotesFolder).toBeNull();
+    expect(reloaded.getConfig().fullscreenHide).toBe(false);
+    expect(reloaded.verifyToken(token)?.id).toBe(device.id);
+  });
 });
