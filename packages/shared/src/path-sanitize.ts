@@ -51,7 +51,7 @@ export function sanitizeRelativePath(input: string): string {
     }
 
     const firstDot = segment.indexOf('.');
-    const reservedCandidate = firstDot === -1 ? segment : segment.slice(0, firstDot);
+    const reservedCandidate = (firstDot === -1 ? segment : segment.slice(0, firstDot)).trimEnd();
     if (WINDOWS_RESERVED_NAME_RE.test(reservedCandidate)) {
       throw new PathValidationError(`Windows reserved device name is not allowed: "${segment}"`);
     }

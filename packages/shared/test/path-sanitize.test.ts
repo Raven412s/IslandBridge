@@ -21,7 +21,7 @@ describe('sanitizeRelativePath', () => {
   });
 
   it('rejects Windows reserved names, illegal chars, control chars, and trailing dots/spaces', () => {
-    for (const bad of ['CON', 'con.txt', 'dir/nul.jpg', 'COM1/a.txt', 'LPT9.log', 'a<b>c.txt', 'file?.mp4', 'dir/name .txt', 'dir/name.', 'a\0b.txt']) {
+    for (const bad of ['CON', 'con.txt', 'CON .a.txt', 'dir/nul.jpg', 'nul   .tar.gz', 'COM1/a.txt', 'COM1 .foo.bar', 'LPT9.log', 'a<b>c.txt', 'file?.mp4', 'dir/name .txt', 'dir/name.', 'a\0b.txt']) {
       expect(() => sanitizeRelativePath(bad)).toThrow(PathValidationError);
     }
   });
