@@ -1,0 +1,1387 @@
+import crypto from 'node:crypto';
+import fsSync from 'node:fs';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import {
+  type NoteDocument,
+  type NotesConfig,
+  type NotesEvent,
+  type NoteSummary,
+  sanitizeRelativePath,
+  SCHEMA_VERSION,
+} from '@islandbridge/shared';
+import { atomicWriteFile } from './atomic-file';
+import {
+  deriveTitleFromBody,
+  extractExplicitNoteId,
+  parseNoteFile,
+  serializeNoteFile,
+} from './frontmatter';
+
+const ATTACHMENTS_DIR = 'attachments';
+const TRASH_DIR = '.islandbridge-trash';
+const SYNC_STATE_FILE = '.sync-state.json';
+const WATCH_DEBOUNCE_MS = 250;
+const CONFLICT_FILE_RE = /\.conflict-[^/\\]+\.md$/i;
+const NOTE_ID_SAFE_RE = /^[a-zA-Z0-9_-]+$/;
+const RENAME_RETRY_DELAYS_MS = [25, 50, 100] as const;
+
+const MIME_TO_EXT: Record<string, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'image/svg+xml': 'svg',
+  'image/bmp': 'bmp',
+  'image/avif': 'avif',
+  'text/plain': 'txt',
+  'application/pdf': 'pdf',
+};
+
+const EXT_TO_MIME: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  svg: 'image/svg+xml',
+  bmp: 'image/bmp',
+  avif: 'image/avif',
+  txt: 'text/plain',
+  pdf: 'application/pdf',
+};
+
+interface SyncNoteRecord {
+  fileName: string;
+  lastSyncedHash: string;
+  trashed?: boolean;
+}
+
+interface SyncStateFile {
+  schemaVersion: number;
+  lastSyncAt: string | null;
+  notes: Record<string, SyncNoteRecord>;
+}
+
+interface ScannedNote {
+  id: string;
+  fileName: string;
+  raw: string;
+  hash: string;
+  birthtimeIso: string;
+  mtimeIso: string;
+}
+
+function sha256Hex(data: string | Uint8Array): string {
+  return crypto.createHash('sha256').update(data).digest('hex');
+}
+
+function normalizeWatchKey(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function slugifyTitle(title: string): string {
+  const slug = title
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48)
+    .replace(/-+$/g, '');
+  return slug.length > 0 ? slug : 'note';
+}
+
+function makeShortId(id: string): string {
+  const cleaned = id.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+  return (cleaned.slice(0, 8) || sha256Hex(id).slice(0, 8));
+}
+
+function makeNoteFileName(title: string, id: string): string {
+  return `${slugifyTitle(title)}-${makeShortId(id)}.md`;
+}
+
+function makeTimestampToken(date = new Date()): string {
+  return date.toISOString().replace(/[:.]/g, '-');
+}
+
+function makeConflictFileName(
+  fileName: string,
+  existingNames: Set<string>,
+  now = new Date(),
+): string {
+  const base = fileName.replace(/\.md$/i, '');
+  const stamp = makeTimestampToken(now);
+  let candidate = `${base}.conflict-${stamp}.md`;
+  let counter = 2;
+  while (existingNames.has(candidate.toLowerCase())) {
+    candidate = `${base}.conflict-${stamp}-${counter}.md`;
+    counter += 1;
+  }
+  return candidate;
+}
+
+function makeUniqueFileName(fileName: string, existingNames: Set<string>): string {
+  if (!existingNames.has(fileName.toLowerCase())) {
+    return fileName;
+  }
+  const base = fileName.replace(/\.md$/i, '');
+  let counter = 2;
+  let candidate = `${base}-${counter}.md`;
+  while (existingNames.has(candidate.toLowerCase())) {
+    counter += 1;
+    candidate = `${base}-${counter}.md`;
+  }
+  return candidate;
+}
+
+function deriveExternalFallbackId(fileName: string): string {
+  return `ext-${sha256Hex(fileName.toLowerCase()).slice(0, 12)}`;
+}
+
+function deriveTitleFromFileName(fileName: string): string {
+  return fileName.replace(/\.md$/i, '').replace(/[-_]+/g, ' ').trim();
+}
+
+function makeExcerpt(body: string): string {
+  const collapsed = body
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (collapsed.length <= 140) {
+    return collapsed;
+  }
+  return `${collapsed.slice(0, 137).trimEnd()}...`;
+}
+
+function isRetryableRenameError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('code' in error)) {
+    return false;
+  }
+  const code = (error as { code?: unknown }).code;
+  return code === 'EPERM' || code === 'EBUSY';
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function isDirectory(dirPath: string | null): Promise<boolean> {
+  if (!dirPath) {
+    return false;
+  }
+  try {
+    const stat = await fs.stat(dirPath);
+    return stat.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+async function fileExists(filePath: string): Promise<boolean> {
+  try {
+    await fs.access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isPathInsideDir(targetPath: string, rootDir: string): boolean {
+  const normalizedRoot = path.resolve(rootDir);
+  const normalizedTarget = path.resolve(targetPath);
+  if (process.platform === 'win32') {
+    const lowerRoot = normalizedRoot.toLowerCase();
+    const lowerTarget = normalizedTarget.toLowerCase();
+    return lowerTarget.startsWith(lowerRoot.endsWith(path.sep) ? lowerRoot : `${lowerRoot}${path.sep}`);
+  }
+  return normalizedTarget.startsWith(
+    normalizedRoot.endsWith(path.sep) ? normalizedRoot : `${normalizedRoot}${path.sep}`,
+  );
+}
+
+function buildNoteDocument(
+  scanned: ScannedNote,
+  conflictBases: Set<string>,
+  trashed = false,
+): NoteDocument {
+  const fallbackTitle = deriveTitleFromFileName(scanned.fileName);
+  const parsed = parseNoteFile(scanned.raw, {
+    id: scanned.id,
+    title: fallbackTitle,
+    createdAt: scanned.birthtimeIso,
+    updatedAt: scanned.mtimeIso,
+  });
+  const baseLower = scanned.fileName.replace(/\.md$/i, '').toLowerCase();
+  const hasConflict = conflictBases.has(baseLower);
+
+  return {
+    id: parsed.meta.id,
+    title: parsed.meta.title,
+    excerpt: makeExcerpt(parsed.body),
+    pinned: parsed.meta.pinned,
+    createdAt: parsed.meta.createdAt,
+    updatedAt: parsed.meta.updatedAt,
+    fileName: scanned.fileName,
+    body: parsed.body,
+    extraFrontmatter: parsed.extraFrontmatter,
+    ...(trashed ? { trashed: true } : {}),
+    ...(hasConflict ? { hasConflict: true } : {}),
+  };
+}
+
+function toSummary(doc: NoteDocument): NoteSummary {
+  return {
+    id: doc.id,
+    title: doc.title,
+    excerpt: doc.excerpt,
+    pinned: doc.pinned,
+    createdAt: doc.createdAt,
+    updatedAt: doc.updatedAt,
+    fileName: doc.fileName,
+    ...(doc.trashed ? { trashed: true } : {}),
+    ...(doc.hasConflict ? { hasConflict: true } : {}),
+  };
+}
+
+export class NotesStore {
+  private readonly internalDir: string;
+  private readonly syncStatePath: string;
+  private readonly getExternalDir: () => string | null;
+  private readonly setExternalDir: (dir: string | null) => Promise<void>;
+  private readonly onEvent?: (e: NotesEvent) => void;
+
+  private syncState: SyncStateFile = {
+    schemaVersion: SCHEMA_VERSION,
+    lastSyncAt: null,
+    notes: {},
+  };
+  private externalAvailable = false;
+  private conflictCount = 0;
+  private trashCount = 0;
+
+  private opChain: Promise<void> = Promise.resolve();
+  private watcher: fsSync.FSWatcher | null = null;
+  private watchedExternalDir: string | null = null;
+  private watchDebounceTimer: NodeJS.Timeout | null = null;
+  private readonly activeWrites = new Map<string, number>();
+  private readonly lastWrittenHashes = new Map<string, string>();
+  private readonly pendingWatchPaths = new Set<string>();
+  private watchSawUnknownPath = false;
+  private disposed = false;
+
+  constructor(
+    internalDir: string,
+    getExternalDir: () => string | null,
+    setExternalDir: (dir: string | null) => Promise<void>,
+    onEvent?: (e: NotesEvent) => void,
+  ) {
+    this.internalDir = path.resolve(internalDir);
+    this.syncStatePath = path.join(this.internalDir, SYNC_STATE_FILE);
+    this.getExternalDir = getExternalDir;
+    this.setExternalDir = setExternalDir;
+    this.onEvent = onEvent;
+  }
+
+  async init(): Promise<void> {
+    await this.enqueue(async () => {
+      await this.ensureInternalDirs();
+      await this.loadSyncState();
+      await this.reconcileExternalInternal();
+    });
+  }
+
+  async listNotes(): Promise<NoteSummary[]> {
+    await this.ensureInternalDirs();
+    const { notes, conflictBases } = await this.scanNoteDirectory(this.internalDir);
+    const summaries: NoteSummary[] = [];
+
+    for (const scanned of notes.values()) {
+      summaries.push(toSummary(buildNoteDocument(scanned, conflictBases)));
+    }
+
+    summaries.sort((a, b) => {
+      if (a.pinned !== b.pinned) {
+        return a.pinned ? -1 : 1;
+      }
+      const timeDiff = Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+      if (Number.isFinite(timeDiff) && timeDiff !== 0) {
+        return timeDiff;
+      }
+      const isoCmp = b.updatedAt.localeCompare(a.updatedAt);
+      if (isoCmp !== 0) {
+        return isoCmp;
+      }
+      return a.fileName.localeCompare(b.fileName);
+    });
+
+    return summaries;
+  }
+
+  async getNote(id: string): Promise<NoteDocument | null> {
+    await this.ensureInternalDirs();
+    const { notes, conflictBases } = await this.scanNoteDirectory(this.internalDir);
+    const scanned = notes.get(id);
+    if (!scanned) {
+      return null;
+    }
+    return buildNoteDocument(scanned, conflictBases);
+  }
+
+  async createNote(draft: {
+    title?: string;
+    body: string;
+    pinned?: boolean;
+  }): Promise<NoteDocument> {
+    return this.enqueue(async () => {
+      await this.ensureInternalDirs();
+      const { notes: existingNotes, allNames } = await this.scanNoteDirectory(this.internalDir);
+
+      const id = crypto.randomUUID();
+      const now = new Date().toISOString();
+      const title =
+        draft.title !== undefined ? draft.title.trim() : deriveTitleFromBody(draft.body);
+      const fileName = makeUniqueFileName(
+        makeNoteFileName(title, id),
+        new Set([...allNames, ...[...existingNotes.values()].map((n) => n.fileName.toLowerCase())]),
+      );
+
+      const raw = serializeNoteFile(
+        {
+          id,
+          title,
+          createdAt: now,
+          updatedAt: now,
+          pinned: Boolean(draft.pinned),
+          schemaVersion: SCHEMA_VERSION,
+        },
+        draft.body,
+        {},
+      );
+      const hash = sha256Hex(raw);
+
+      await this.writeTrackedFile(path.join(this.internalDir, fileName), raw);
+
+      const externalSynced = await this.tryWriteExternalFile(fileName, raw);
+      if (externalSynced) {
+        this.syncState.notes[id] = { fileName, lastSyncedHash: hash };
+        this.syncState.lastSyncAt = new Date().toISOString();
+      }
+      await this.saveSyncState();
+      await this.refreshCounts();
+
+      const doc = buildNoteDocument(
+        {
+          id,
+          fileName,
+          raw,
+          hash,
+          birthtimeIso: now,
+          mtimeIso: now,
+        },
+        await this.getConflictBases(this.internalDir),
+      );
+      this.emit({ type: 'updated', note: toSummary(doc) });
+      return doc;
+    });
+  }
+
+  async updateNote(
+    id: string,
+    patch: { title?: string; body?: string; pinned?: boolean },
+  ): Promise<NoteDocument> {
+    return this.enqueue(async () => {
+      await this.ensureInternalDirs();
+      const { notes, conflictBases } = await this.scanNoteDirectory(this.internalDir);
+      const existing = notes.get(id);
+      if (!existing) {
+        throw new Error(`Note not found: ${id}`);
+      }
+
+      const parsed = parseNoteFile(existing.raw, {
+        id: existing.id,
+        title: deriveTitleFromFileName(existing.fileName),
+        createdAt: existing.birthtimeIso,
+        updatedAt: existing.mtimeIso,
+      });
+
+      const prevTimeMs = Date.parse(parsed.meta.updatedAt);
+      const nextTimeMs = Number.isFinite(prevTimeMs)
+        ? Math.max(Date.now(), prevTimeMs + 1)
+        : Date.now();
+      const updatedAt = new Date(nextTimeMs).toISOString();
+
+      const nextMeta = {
+        ...parsed.meta,
+        title: patch.title !== undefined ? patch.title.trim() : parsed.meta.title,
+        pinned: patch.pinned !== undefined ? Boolean(patch.pinned) : parsed.meta.pinned,
+        updatedAt,
+        schemaVersion: SCHEMA_VERSION,
+      };
+      const nextBody = patch.body !== undefined ? patch.body : parsed.body;
+      const nextRaw = serializeNoteFile(nextMeta, nextBody, parsed.extraFrontmatter);
+      const nextHash = sha256Hex(nextRaw);
+
+      await this.writeTrackedFile(path.join(this.internalDir, existing.fileName), nextRaw);
+
+      const extDir = this.getExternalDir();
+      const extReady = await this.updateExternalAvailability(extDir);
+      if (extReady && extDir) {
+        const extFilePath = path.join(extDir, existing.fileName);
+        let conflictSaved = false;
+
+        // Guard against clobbering an un-reconciled external edit before the watch debounce fires.
+        if (await fileExists(extFilePath)) {
+          try {
+            const extRaw = await fs.readFile(extFilePath, 'utf8');
+            const extHash = sha256Hex(extRaw);
+            const lastSyncedHash = this.syncState.notes[id]?.lastSyncedHash;
+            const externalDiverged =
+              extHash !== existing.hash &&
+              extHash !== nextHash &&
+              (lastSyncedHash === undefined || extHash !== lastSyncedHash);
+            if (externalDiverged) {
+              const conflictFileName = await this.preserveConflictCopy(
+                extDir,
+                id,
+                existing.fileName,
+                extRaw,
+              );
+              conflictBases.add(existing.fileName.replace(/\.md$/i, '').toLowerCase());
+              this.emit({ type: 'conflict', noteId: id, conflictFileName });
+              conflictSaved = true;
+            }
+          } catch {
+            // Fall through to tryWriteExternalFile, which will update externalAvailable if inaccessible.
+          }
+        }
+
+        const externalSynced = await this.tryWriteExternalFile(existing.fileName, nextRaw);
+        if (externalSynced) {
+          this.syncState.notes[id] = {
+            fileName: existing.fileName,
+            lastSyncedHash: nextHash,
+          };
+          this.syncState.lastSyncAt = new Date().toISOString();
+        } else if (conflictSaved) {
+          await this.refreshCounts();
+        }
+      }
+
+      await this.saveSyncState();
+      await this.refreshCounts();
+
+      const doc = buildNoteDocument(
+        {
+          id,
+          fileName: existing.fileName,
+          raw: nextRaw,
+          hash: nextHash,
+          birthtimeIso: existing.birthtimeIso,
+          mtimeIso: updatedAt,
+        },
+        conflictBases,
+      );
+      this.emit({ type: 'updated', note: toSummary(doc) });
+      return doc;
+    });
+  }
+
+  async deleteNote(id: string): Promise<void> {
+    await this.enqueue(async () => {
+      await this.ensureInternalDirs();
+      const { notes } = await this.scanNoteDirectory(this.internalDir);
+      const existing = notes.get(id);
+      if (!existing) {
+        return;
+      }
+
+      const internalSrc = path.join(this.internalDir, existing.fileName);
+      const internalTrashDest = path.join(this.internalDir, TRASH_DIR, existing.fileName);
+      await this.moveTrackedFile(internalSrc, internalTrashDest);
+
+      const extDir = this.getExternalDir();
+      const extReady = await this.updateExternalAvailability(extDir);
+      let externalTrashed = false;
+      if (extReady && extDir) {
+        const extSrc = path.join(extDir, existing.fileName);
+        if (await fileExists(extSrc)) {
+          try {
+            await this.moveTrackedFile(extSrc, path.join(extDir, TRASH_DIR, existing.fileName));
+            externalTrashed = true;
+          } catch {
+            this.setExternalAvailable(false, extDir);
+          }
+        } else {
+          externalTrashed = true;
+        }
+      }
+
+      const prevRecord = this.syncState.notes[id];
+      this.syncState.notes[id] = {
+        fileName: existing.fileName,
+        lastSyncedHash: externalTrashed
+          ? existing.hash
+          : prevRecord?.lastSyncedHash ?? existing.hash,
+        trashed: true,
+      };
+      await this.saveSyncState();
+      await this.refreshCounts();
+      this.emit({ type: 'deleted', noteId: id });
+    });
+  }
+
+  async restoreNote(id: string): Promise<NoteDocument | null> {
+    return this.enqueue(async () => {
+      await this.ensureInternalDirs();
+      const internalTrashDir = path.join(this.internalDir, TRASH_DIR);
+      const { notes: trashedInternal } = await this.scanNoteDirectory(internalTrashDir);
+      let trashed = trashedInternal.get(id);
+      let sourceDir = internalTrashDir;
+
+      const extDir = this.getExternalDir();
+      const extReady = await this.updateExternalAvailability(extDir);
+      if (!trashed && extReady && extDir) {
+        const extTrashDir = path.join(extDir, TRASH_DIR);
+        const { notes: trashedExternal } = await this.scanNoteDirectory(extTrashDir);
+        trashed = trashedExternal.get(id);
+        sourceDir = extTrashDir;
+      }
+
+      if (!trashed) {
+        return null;
+      }
+
+      const { allNames: activeInternalNames, conflictBases } = await this.scanNoteDirectory(
+        this.internalDir,
+      );
+      const targetFileName = makeUniqueFileName(trashed.fileName, activeInternalNames);
+      const internalDest = path.join(this.internalDir, targetFileName);
+
+      if (sourceDir === internalTrashDir) {
+        await this.moveTrackedFile(path.join(internalTrashDir, trashed.fileName), internalDest);
+      } else {
+        await this.writeTrackedFile(internalDest, trashed.raw);
+        try {
+          await this.unlinkTrackedFile(path.join(sourceDir, trashed.fileName));
+        } catch {
+          // Non-fatal if external trash entry disappears during restore.
+        }
+      }
+
+      let externalSynced = false;
+      if (extReady && extDir) {
+        const extTrashPath = path.join(extDir, TRASH_DIR, trashed.fileName);
+        if (await fileExists(extTrashPath)) {
+          try {
+            await this.moveTrackedFile(extTrashPath, path.join(extDir, targetFileName));
+            externalSynced = true;
+          } catch {
+            externalSynced = await this.tryWriteExternalFile(targetFileName, trashed.raw);
+          }
+        } else {
+          externalSynced = await this.tryWriteExternalFile(targetFileName, trashed.raw);
+        }
+      }
+
+      if (externalSynced) {
+        this.syncState.notes[id] = {
+          fileName: targetFileName,
+          lastSyncedHash: trashed.hash,
+        };
+        this.syncState.lastSyncAt = new Date().toISOString();
+      } else {
+        delete this.syncState.notes[id];
+      }
+
+      await this.saveSyncState();
+      await this.refreshCounts();
+
+      const doc = buildNoteDocument(
+        {
+          ...trashed,
+          fileName: targetFileName,
+        },
+        conflictBases,
+      );
+      this.emit({ type: 'restored', note: toSummary(doc) });
+      return doc;
+    });
+  }
+
+  async emptyTrash(): Promise<void> {
+    await this.enqueue(async () => {
+      await this.ensureInternalDirs();
+      await this.clearDirectoryFiles(path.join(this.internalDir, TRASH_DIR));
+
+      const extDir = this.getExternalDir();
+      const extReady = await this.updateExternalAvailability(extDir);
+      if (extReady && extDir) {
+        try {
+          await this.clearDirectoryFiles(path.join(extDir, TRASH_DIR));
+        } catch {
+          this.setExternalAvailable(false, extDir);
+        }
+      }
+
+      for (const [id, rec] of Object.entries(this.syncState.notes)) {
+        if (rec.trashed) {
+          delete this.syncState.notes[id];
+        }
+      }
+
+      await this.saveSyncState();
+      await this.refreshCounts();
+    });
+  }
+
+  async saveAttachment(
+    noteId: string,
+    mimeType: string,
+    bytesBase64: string,
+  ): Promise<{ relPath: string }> {
+    if (typeof noteId !== 'string' || !NOTE_ID_SAFE_RE.test(noteId)) {
+      throw new Error(`Invalid noteId for attachment: ${noteId}`);
+    }
+    const normalizedMime = mimeType.split(';')[0]?.trim().toLowerCase() ?? '';
+    const ext = MIME_TO_EXT[normalizedMime] ?? 'bin';
+    const bytes = Buffer.from(bytesBase64, 'base64');
+    const hash12 = sha256Hex(bytes).slice(0, 12);
+    const fileName = `${noteId}-${hash12}.${ext}`;
+    const relPath = `${ATTACHMENTS_DIR}/${fileName}`;
+
+    await this.writeTrackedFile(
+      path.join(this.internalDir, ATTACHMENTS_DIR, fileName),
+      bytes,
+    );
+
+    const extDir = this.getExternalDir();
+    const extReady = await this.updateExternalAvailability(extDir);
+    if (extReady && extDir) {
+      await this.tryWriteExternalFile(path.join(ATTACHMENTS_DIR, fileName), bytes);
+    }
+
+    return { relPath };
+  }
+
+  async readAttachmentDataUrl(relPath: string): Promise<string | null> {
+    if (typeof relPath !== 'string' || relPath.length === 0 || relPath.includes('\0')) {
+      return null;
+    }
+
+    let sanitized: string;
+    try {
+      sanitized = sanitizeRelativePath(relPath);
+    } catch {
+      return null;
+    }
+
+    const segments = sanitized.split('/');
+    if (segments.length < 2 || segments[0] !== ATTACHMENTS_DIR) {
+      return null;
+    }
+
+    const subSegments = segments.slice(1);
+    const candidates = [this.internalDir];
+    const extDir = this.getExternalDir();
+    if (extDir && (await isDirectory(extDir))) {
+      candidates.push(path.resolve(extDir));
+    }
+
+    for (const root of candidates) {
+      const attachmentsRoot = path.resolve(root, ATTACHMENTS_DIR);
+      const targetPath = path.resolve(attachmentsRoot, ...subSegments);
+      if (!isPathInsideDir(targetPath, attachmentsRoot)) {
+        continue;
+      }
+
+      try {
+        const [realRoot, realTarget] = await Promise.all([
+          fs.realpath(attachmentsRoot),
+          fs.realpath(targetPath),
+        ]);
+        if (!isPathInsideDir(realTarget, realRoot)) {
+          return null;
+        }
+        const stat = await fs.stat(realTarget);
+        if (!stat.isFile()) {
+          continue;
+        }
+        const bytes = await fs.readFile(realTarget);
+        const ext = path.extname(realTarget).slice(1).toLowerCase();
+        const mimeType = EXT_TO_MIME[ext] ?? 'application/octet-stream';
+        return `data:${mimeType};base64,${bytes.toString('base64')}`;
+      } catch {
+        continue;
+      }
+    }
+
+    return null;
+  }
+
+  async chooseExternalFolder(dir: string): Promise<NotesConfig> {
+    const trimmed = dir.trim();
+    if (!trimmed) {
+      throw new Error('External notes folder path must not be empty');
+    }
+    const resolved = path.resolve(trimmed);
+    await fs.mkdir(resolved, { recursive: true });
+    await this.setExternalDir(resolved);
+    await this.reconcileExternal();
+    return this.getConfig();
+  }
+
+  async reconcileExternal(): Promise<{ imported: string[]; conflicts: string[] }> {
+    return this.enqueue(async () => {
+      await this.ensureInternalDirs();
+      return this.reconcileExternalInternal();
+    });
+  }
+
+  getConfig(): NotesConfig {
+    return {
+      internalDir: this.internalDir,
+      externalDir: this.getExternalDir(),
+      externalAvailable: this.externalAvailable,
+      lastSyncAt: this.syncState.lastSyncAt,
+      conflictCount: this.conflictCount,
+      trashCount: this.trashCount,
+    };
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    if (this.watchDebounceTimer !== null) {
+      clearTimeout(this.watchDebounceTimer);
+      this.watchDebounceTimer = null;
+    }
+    this.pendingWatchPaths.clear();
+    this.lastWrittenHashes.clear();
+    this.closeWatcher();
+  }
+
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.opChain.then(fn, fn);
+    this.opChain = next.then(
+      () => {},
+      () => {},
+    );
+    return next;
+  }
+
+  private emit(event: NotesEvent): void {
+    this.onEvent?.(event);
+  }
+
+  private async ensureInternalDirs(): Promise<void> {
+    await fs.mkdir(this.internalDir, { recursive: true });
+    await fs.mkdir(path.join(this.internalDir, ATTACHMENTS_DIR), { recursive: true });
+    await fs.mkdir(path.join(this.internalDir, TRASH_DIR), { recursive: true });
+  }
+
+  private async loadSyncState(): Promise<void> {
+    try {
+      const raw = await fs.readFile(this.syncStatePath, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<SyncStateFile>;
+      if (parsed && typeof parsed === 'object' && parsed.notes && typeof parsed.notes === 'object') {
+        this.syncState = {
+          schemaVersion:
+            typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : SCHEMA_VERSION,
+          lastSyncAt: typeof parsed.lastSyncAt === 'string' ? parsed.lastSyncAt : null,
+          notes: { ...parsed.notes },
+        };
+      }
+    } catch {
+      this.syncState = {
+        schemaVersion: SCHEMA_VERSION,
+        lastSyncAt: null,
+        notes: {},
+      };
+    }
+  }
+
+  private async saveSyncState(): Promise<void> {
+    const serialized = `${JSON.stringify(this.syncState, null, 2)}\n`;
+    await this.writeTrackedFile(this.syncStatePath, serialized);
+  }
+
+  private setExternalAvailable(available: boolean, externalDir: string | null): void {
+    if (this.externalAvailable !== available) {
+      this.externalAvailable = available;
+      this.emit({ type: 'external-status', externalAvailable: available, externalDir });
+    }
+  }
+
+  private async updateExternalAvailability(externalDir: string | null): Promise<boolean> {
+    const available = await isDirectory(externalDir);
+    this.setExternalAvailable(available, externalDir);
+    if (!available) {
+      this.closeWatcher();
+    }
+    return available;
+  }
+
+  private async tryWriteExternalFile(
+    relativePath: string,
+    data: string | Uint8Array,
+  ): Promise<boolean> {
+    const extDir = this.getExternalDir();
+    if (!(await this.updateExternalAvailability(extDir)) || !extDir) {
+      return false;
+    }
+    try {
+      await this.writeTrackedFile(path.join(extDir, relativePath), data);
+      return true;
+    } catch {
+      this.setExternalAvailable(false, extDir);
+      return false;
+    }
+  }
+
+  private markActiveWrite(filePath: string, writtenHash?: string): () => void {
+    const key = normalizeWatchKey(filePath);
+    this.activeWrites.set(key, (this.activeWrites.get(key) ?? 0) + 1);
+    if (writtenHash !== undefined) {
+      this.lastWrittenHashes.set(key, writtenHash);
+    }
+    return () => {
+      const remaining = (this.activeWrites.get(key) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.activeWrites.delete(key);
+      } else {
+        this.activeWrites.set(key, remaining);
+      }
+    };
+  }
+
+  private async writeTrackedFile(
+    filePath: string,
+    data: string | Uint8Array,
+  ): Promise<void> {
+    const release = this.markActiveWrite(filePath, sha256Hex(data));
+    try {
+      await atomicWriteFile(filePath, data);
+    } finally {
+      release();
+    }
+  }
+
+  private async unlinkTrackedFile(filePath: string): Promise<void> {
+    const release = this.markActiveWrite(filePath);
+    try {
+      await fs.unlink(filePath);
+    } finally {
+      release();
+    }
+  }
+
+  private async moveTrackedFile(srcPath: string, destPath: string): Promise<void> {
+    const releaseSrc = this.markActiveWrite(srcPath);
+    const releaseDest = this.markActiveWrite(destPath);
+    try {
+      await fs.mkdir(path.dirname(destPath), { recursive: true });
+      let attempt = 0;
+      while (true) {
+        try {
+          await fs.rename(srcPath, destPath);
+          return;
+        } catch (error) {
+          const code =
+            typeof error === 'object' && error !== null && 'code' in error
+              ? (error as { code?: unknown }).code
+              : undefined;
+          if (code === 'EXDEV') {
+            const bytes = await fs.readFile(srcPath);
+            await atomicWriteFile(destPath, bytes);
+            await fs.unlink(srcPath);
+            return;
+          }
+          const retryDelay = RENAME_RETRY_DELAYS_MS[attempt];
+          if (!isRetryableRenameError(error) || retryDelay === undefined) {
+            throw error;
+          }
+          attempt += 1;
+          await delay(retryDelay);
+        }
+      }
+    } finally {
+      releaseSrc();
+      releaseDest();
+    }
+  }
+
+  private async clearDirectoryFiles(dirPath: string): Promise<void> {
+    let entries: fsSync.Dirent[];
+    try {
+      entries = await fs.readdir(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.isFile()) {
+        await this.unlinkTrackedFile(path.join(dirPath, entry.name)).catch(() => {});
+      }
+    }
+  }
+
+  private async scanNoteDirectory(dirPath: string): Promise<{
+    notes: Map<string, ScannedNote>;
+    conflictFiles: string[];
+    conflictBases: Set<string>;
+    allNames: Set<string>;
+  }> {
+    const notes = new Map<string, ScannedNote>();
+    const conflictFiles: string[] = [];
+    const conflictBases = new Set<string>();
+    const allNames = new Set<string>();
+
+    let entries: fsSync.Dirent[];
+    try {
+      entries = await fs.readdir(dirPath, { withFileTypes: true });
+    } catch {
+      return { notes, conflictFiles, conflictBases, allNames };
+    }
+
+    const mdNames = entries
+      .filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith('.md'))
+      .map((entry) => entry.name)
+      .sort((a, b) => a.localeCompare(b));
+
+    for (const fileName of mdNames) {
+      allNames.add(fileName.toLowerCase());
+      if (CONFLICT_FILE_RE.test(fileName)) {
+        conflictFiles.push(fileName);
+        const match = fileName.match(/^(.+)\.conflict-[^/\\]+\.md$/i);
+        if (match?.[1]) {
+          conflictBases.add(match[1].toLowerCase());
+        }
+        continue;
+      }
+
+      const filePath = path.join(dirPath, fileName);
+      try {
+        const [raw, stat] = await Promise.all([
+          fs.readFile(filePath, 'utf8'),
+          fs.stat(filePath),
+        ]);
+        const explicitId = extractExplicitNoteId(raw);
+        const id = explicitId ?? deriveExternalFallbackId(fileName);
+        const birthtimeIso =
+          !Number.isNaN(stat.birthtimeMs) && stat.birthtimeMs > 0
+            ? stat.birthtime.toISOString()
+            : stat.mtime.toISOString();
+        const mtimeIso = stat.mtime.toISOString();
+        notes.set(id, {
+          id,
+          fileName,
+          raw,
+          hash: sha256Hex(raw),
+          birthtimeIso,
+          mtimeIso,
+        });
+      } catch {
+        // Skip unreadable or transiently replaced files; next reconcile will retry.
+      }
+    }
+
+    return { notes, conflictFiles, conflictBases, allNames };
+  }
+
+  private async getConflictBases(dirPath: string): Promise<Set<string>> {
+    const { conflictBases } = await this.scanNoteDirectory(dirPath);
+    return conflictBases;
+  }
+
+  private async refreshCounts(): Promise<void> {
+    const { conflictFiles } = await this.scanNoteDirectory(this.internalDir);
+    this.conflictCount = conflictFiles.length;
+
+    let trash = 0;
+    try {
+      const entries = await fs.readdir(path.join(this.internalDir, TRASH_DIR), {
+        withFileTypes: true,
+      });
+      trash = entries.filter(
+        (entry) => entry.isFile() && entry.name.toLowerCase().endsWith('.md'),
+      ).length;
+    } catch {
+      trash = 0;
+    }
+    this.trashCount = trash;
+  }
+
+  private async preserveConflictCopy(
+    externalDir: string,
+    noteId: string,
+    preferredFileName: string,
+    externalRaw: string,
+  ): Promise<string> {
+    const [intScan, extScan] = await Promise.all([
+      this.scanNoteDirectory(this.internalDir),
+      this.scanNoteDirectory(externalDir),
+    ]);
+    const existingNames = new Set([...intScan.allNames, ...extScan.allNames]);
+    const conflictFileName = makeConflictFileName(preferredFileName, existingNames);
+
+    // Always write the conflict copy to both dirs FIRST so a crash never loses the external edit.
+    await this.writeTrackedFile(path.join(this.internalDir, conflictFileName), externalRaw);
+    await this.tryWriteExternalFile(conflictFileName, externalRaw);
+    void noteId;
+    return conflictFileName;
+  }
+
+  private async reconcileExternalInternal(): Promise<{
+    imported: string[];
+    conflicts: string[];
+  }> {
+    const imported: string[] = [];
+    const conflicts: string[] = [];
+    const extDirRaw = this.getExternalDir();
+    const extReady = await this.updateExternalAvailability(extDirRaw);
+
+    if (!extReady || !extDirRaw) {
+      await this.refreshCounts();
+      return { imported, conflicts };
+    }
+
+    const extDir = path.resolve(extDirRaw);
+    await fs.mkdir(path.join(extDir, ATTACHMENTS_DIR), { recursive: true }).catch(() => {});
+    this.ensureWatcher(extDir);
+
+    const [intScan, extScan, intTrashScan, extTrashScan] = await Promise.all([
+      this.scanNoteDirectory(this.internalDir),
+      this.scanNoteDirectory(extDir),
+      this.scanNoteDirectory(path.join(this.internalDir, TRASH_DIR)),
+      this.scanNoteDirectory(path.join(extDir, TRASH_DIR)),
+    ]);
+
+    const usedIntNames = new Set(intScan.allNames);
+    const usedExtNames = new Set(extScan.allNames);
+    const allIds = new Set<string>([
+      ...intScan.notes.keys(),
+      ...extScan.notes.keys(),
+    ]);
+
+    for (const id of allIds) {
+      const intNote = intScan.notes.get(id);
+      const extNote = extScan.notes.get(id);
+      const syncRec = this.syncState.notes[id];
+
+      if (intNote && extNote) {
+        if (intNote.hash === extNote.hash) {
+          this.syncState.notes[id] = {
+            fileName: intNote.fileName,
+            lastSyncedHash: intNote.hash,
+          };
+          continue;
+        }
+
+        const hasBaseline = syncRec !== undefined && !syncRec.trashed;
+        const intChanged = !hasBaseline || intNote.hash !== syncRec.lastSyncedHash;
+        const extChanged = !hasBaseline || extNote.hash !== syncRec.lastSyncedHash;
+
+        if (extChanged && !intChanged) {
+          // External-only edit: reload into internal.
+          await this.writeTrackedFile(
+            path.join(this.internalDir, intNote.fileName),
+            extNote.raw,
+          );
+          this.syncState.notes[id] = {
+            fileName: intNote.fileName,
+            lastSyncedHash: extNote.hash,
+          };
+          imported.push(id);
+          const doc = buildNoteDocument(
+            { ...extNote, fileName: intNote.fileName },
+            intScan.conflictBases,
+          );
+          this.emit({ type: 'updated', note: toSummary(doc) });
+        } else if (intChanged && !extChanged) {
+          // Internal-only edit: push to external.
+          const synced = await this.tryWriteExternalFile(extNote.fileName, intNote.raw);
+          if (synced) {
+            this.syncState.notes[id] = {
+              fileName: intNote.fileName,
+              lastSyncedHash: intNote.hash,
+            };
+          }
+        } else {
+          // Both sides changed (or merging colliding IDs without a baseline): preserve BOTH.
+          const conflictFileName = await this.preserveConflictCopy(
+            extDir,
+            id,
+            intNote.fileName,
+            extNote.raw,
+          );
+          usedIntNames.add(conflictFileName.toLowerCase());
+          usedExtNames.add(conflictFileName.toLowerCase());
+          intScan.conflictBases.add(intNote.fileName.replace(/\.md$/i, '').toLowerCase());
+          conflicts.push(conflictFileName);
+
+          const synced = await this.tryWriteExternalFile(extNote.fileName, intNote.raw);
+          if (synced) {
+            this.syncState.notes[id] = {
+              fileName: intNote.fileName,
+              lastSyncedHash: intNote.hash,
+            };
+          }
+          this.emit({ type: 'conflict', noteId: id, conflictFileName });
+        }
+      } else if (!intNote && extNote) {
+        const trashedInt = intTrashScan.notes.get(id);
+        if (syncRec?.trashed && trashedInt && extNote.hash === syncRec.lastSyncedHash) {
+          // Deferred trash from when external was offline and external copy wasn't modified.
+          await this.moveTrackedFile(
+            path.join(extDir, extNote.fileName),
+            path.join(extDir, TRASH_DIR, extNote.fileName),
+          ).catch(() => {});
+          continue;
+        }
+
+        // Import note from external into internal without overwriting any existing filename.
+        const targetFileName = makeUniqueFileName(extNote.fileName, usedIntNames);
+        usedIntNames.add(targetFileName.toLowerCase());
+        await this.writeTrackedFile(
+          path.join(this.internalDir, targetFileName),
+          extNote.raw,
+        );
+        this.syncState.notes[id] = {
+          fileName: targetFileName,
+          lastSyncedHash: extNote.hash,
+        };
+        imported.push(id);
+        const doc = buildNoteDocument(
+          { ...extNote, fileName: targetFileName },
+          intScan.conflictBases,
+        );
+        this.emit({ type: 'updated', note: toSummary(doc) });
+      } else if (intNote && !extNote) {
+        const trashedExt = extTrashScan.notes.get(id);
+        if (syncRec && !syncRec.trashed && trashedExt && intNote.hash === syncRec.lastSyncedHash) {
+          // Note was soft-deleted externally and internal wasn't modified.
+          await this.moveTrackedFile(
+            path.join(this.internalDir, intNote.fileName),
+            path.join(this.internalDir, TRASH_DIR, intNote.fileName),
+          );
+          this.syncState.notes[id] = {
+            fileName: intNote.fileName,
+            lastSyncedHash: intNote.hash,
+            trashed: true,
+          };
+          this.emit({ type: 'deleted', noteId: id });
+          continue;
+        }
+
+        // Internal-only note (or deleted unexpectedly outside trash): push to external so notes are never lost.
+        const targetFileName = makeUniqueFileName(intNote.fileName, usedExtNames);
+        usedExtNames.add(targetFileName.toLowerCase());
+        const synced = await this.tryWriteExternalFile(targetFileName, intNote.raw);
+        if (synced) {
+          this.syncState.notes[id] = {
+            fileName: intNote.fileName,
+            lastSyncedHash: intNote.hash,
+          };
+        }
+      }
+    }
+
+    // Mirror any conflict files discovered on only one side.
+    const intConflictSet = new Set(intScan.conflictFiles.map((f) => f.toLowerCase()));
+    const extConflictSet = new Set(extScan.conflictFiles.map((f) => f.toLowerCase()));
+    for (const conflictFile of extScan.conflictFiles) {
+      if (!intConflictSet.has(conflictFile.toLowerCase())) {
+        try {
+          const raw = await fs.readFile(path.join(extDir, conflictFile), 'utf8');
+          await this.writeTrackedFile(path.join(this.internalDir, conflictFile), raw);
+        } catch {
+          // Ignore transient read errors.
+        }
+      }
+    }
+    for (const conflictFile of intScan.conflictFiles) {
+      if (!extConflictSet.has(conflictFile.toLowerCase())) {
+        try {
+          const raw = await fs.readFile(path.join(this.internalDir, conflictFile), 'utf8');
+          await this.tryWriteExternalFile(conflictFile, raw);
+        } catch {
+          // Ignore transient read errors.
+        }
+      }
+    }
+
+    await this.syncAttachments(extDir);
+
+    if (this.externalAvailable) {
+      this.syncState.lastSyncAt = new Date().toISOString();
+    }
+    await this.saveSyncState();
+    await this.refreshCounts();
+
+    return { imported, conflicts };
+  }
+
+  private async syncAttachments(extDir: string): Promise<void> {
+    const intAttDir = path.join(this.internalDir, ATTACHMENTS_DIR);
+    const extAttDir = path.join(extDir, ATTACHMENTS_DIR);
+    await fs.mkdir(intAttDir, { recursive: true });
+    await fs.mkdir(extAttDir, { recursive: true }).catch(() => {});
+
+    const [intEntries, extEntries] = await Promise.all([
+      fs.readdir(intAttDir, { withFileTypes: true }).catch(() => []),
+      fs.readdir(extAttDir, { withFileTypes: true }).catch(() => []),
+    ]);
+
+    const intFiles = new Map<string, string>();
+    for (const entry of intEntries) {
+      if (entry.isFile()) {
+        intFiles.set(entry.name.toLowerCase(), entry.name);
+      }
+    }
+
+    const extFiles = new Map<string, string>();
+    for (const entry of extEntries) {
+      if (entry.isFile()) {
+        extFiles.set(entry.name.toLowerCase(), entry.name);
+      }
+    }
+
+    for (const [key, name] of extFiles) {
+      if (!intFiles.has(key)) {
+        try {
+          const bytes = await fs.readFile(path.join(extAttDir, name));
+          await this.writeTrackedFile(path.join(intAttDir, name), bytes);
+        } catch {
+          // Ignore transient read failure.
+        }
+      }
+    }
+
+    for (const [key, name] of intFiles) {
+      if (!extFiles.has(key)) {
+        try {
+          const bytes = await fs.readFile(path.join(intAttDir, name));
+          await this.tryWriteExternalFile(path.join(ATTACHMENTS_DIR, name), bytes);
+        } catch {
+          // Ignore transient read failure.
+        }
+      }
+    }
+  }
+
+  private ensureWatcher(extDir: string): void {
+    if (this.disposed) {
+      return;
+    }
+    const normalized = path.resolve(extDir);
+    if (
+      this.watcher !== null &&
+      this.watchedExternalDir !== null &&
+      normalizeWatchKey(this.watchedExternalDir) === normalizeWatchKey(normalized)
+    ) {
+      return;
+    }
+
+    this.closeWatcher();
+    try {
+      const watcher = fsSync.watch(normalized, { persistent: false }, (_event, rawFilename) => {
+        if (this.disposed) {
+          return;
+        }
+        if (rawFilename === null || rawFilename === undefined) {
+          this.watchSawUnknownPath = true;
+          this.scheduleReconcile();
+          return;
+        }
+        const fileName = rawFilename.toString();
+        const base = path.basename(fileName);
+        if (base.includes('.tmp-') || base === SYNC_STATE_FILE) {
+          return;
+        }
+        const fullPath = path.join(normalized, fileName);
+        const fullKey = normalizeWatchKey(fullPath);
+        if (this.activeWrites.has(fullKey)) {
+          return;
+        }
+        this.pendingWatchPaths.add(fullPath);
+        this.scheduleReconcile();
+      });
+
+      watcher.on('error', () => {
+        if (this.watcher === watcher) {
+          this.closeWatcher();
+          this.setExternalAvailable(false, this.getExternalDir());
+        }
+      });
+
+      this.watcher = watcher;
+      this.watchedExternalDir = normalized;
+    } catch {
+      this.watcher = null;
+      this.watchedExternalDir = null;
+    }
+  }
+
+  private scheduleReconcile(): void {
+    if (this.disposed) {
+      return;
+    }
+    if (this.watchDebounceTimer !== null) {
+      clearTimeout(this.watchDebounceTimer);
+    }
+    this.watchDebounceTimer = setTimeout(() => {
+      this.watchDebounceTimer = null;
+      if (this.disposed) {
+        return;
+      }
+      const changedPaths = [...this.pendingWatchPaths];
+      const unknownPath = this.watchSawUnknownPath;
+      this.pendingWatchPaths.clear();
+      this.watchSawUnknownPath = false;
+      void this.reconcileIfChanged(changedPaths, unknownPath).catch(() => {});
+    }, WATCH_DEBOUNCE_MS);
+  }
+
+  private async reconcileIfChanged(
+    changedPaths: string[],
+    unknownPath: boolean,
+  ): Promise<void> {
+    if (!unknownPath && changedPaths.length > 0) {
+      let allMatchSelfWrite = true;
+      for (const filePath of changedPaths) {
+        const expectedHash = this.lastWrittenHashes.get(normalizeWatchKey(filePath));
+        if (!expectedHash) {
+          allMatchSelfWrite = false;
+          break;
+        }
+        try {
+          const bytes = await fs.readFile(filePath);
+          if (sha256Hex(bytes) !== expectedHash) {
+            allMatchSelfWrite = false;
+            break;
+          }
+        } catch {
+          allMatchSelfWrite = false;
+          break;
+        }
+      }
+      if (allMatchSelfWrite) {
+        return;
+      }
+    }
+    await this.reconcileExternal();
+  }
+
+  private closeWatcher(): void {
+    if (this.watcher !== null) {
+      try {
+        this.watcher.close();
+      } catch {
+        // Ignore close errors.
+      }
+      this.watcher = null;
+      this.watchedExternalDir = null;
+    }
+  }
+}
