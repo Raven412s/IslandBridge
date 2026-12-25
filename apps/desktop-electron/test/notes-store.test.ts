@@ -6,7 +6,8 @@ import {
   type NotesEvent,
   SCHEMA_VERSION,
 } from '@islandbridge/shared';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as atomicFile from '../src/main/atomic-file';
 import { parseNoteFile, serializeNoteFile } from '../src/main/frontmatter';
 import { NotesStore } from '../src/main/notes-store';
 
@@ -472,5 +473,243 @@ describe('NotesStore', () => {
 
     const reloaded = await store.getNote(note.id);
     expect(reloaded?.body).toBe('edited externally via obsidian\n');
+  });
+
+  it('skips overwriting the external main file when external conflict-copy write fails', async () => {
+    let currentExt: string | null = externalDir;
+    const offlineExt = path.join(tmpDir, 'offline-conflict-fail');
+    const store = createStore({
+      getExternal: () => currentExt,
+      setExternal: async (dir) => {
+        currentExt = dir;
+      },
+    });
+    await store.init();
+
+    const note = await store.createNote({ title: 'Safe Conflict', body: 'v0' });
+
+    // Edit internally while external is offline.
+    currentExt = offlineExt;
+    await store.updateNote(note.id, { body: 'Internal offline v1' });
+
+    // Edit external main file directly.
+    const extMainPath = path.join(externalDir, note.fileName);
+    const parsed = parseNoteFile(await fs.readFile(extMainPath, 'utf8'));
+    const extRaw = serializeNoteFile(
+      { ...parsed.meta, updatedAt: '2026-12-27T02:00:00.000Z' },
+      'External version must survive!',
+      parsed.extraFrontmatter,
+    );
+    await fs.writeFile(extMainPath, extRaw, 'utf8');
+
+    // Reconnect, but fail only external .conflict- writes during reconcileExternal().
+    currentExt = externalDir;
+    const realAtomicWrite = atomicFile.atomicWriteFile;
+    const spy = vi
+      .spyOn(atomicFile, 'atomicWriteFile')
+      .mockImplementation(async (filePath, data) => {
+        if (
+          path.resolve(filePath).toLowerCase().startsWith(path.resolve(externalDir).toLowerCase()) &&
+          filePath.includes('.conflict-')
+        ) {
+          throw new Error('Simulated external write failure');
+        }
+        return realAtomicWrite(filePath, data);
+      });
+
+    try {
+      const reconResult = await store.reconcileExternal();
+      expect(reconResult.conflicts).toHaveLength(1);
+      const conflictFile = reconResult.conflicts[0]!;
+      expect(await fs.readFile(path.join(internalDir, conflictFile), 'utf8')).toContain(
+        'External version must survive!',
+      );
+      // External main file must NOT be overwritten when conflict copy failed externally.
+      expect(await fs.readFile(extMainPath, 'utf8')).toContain(
+        'External version must survive!',
+      );
+
+      // Also verify updateNote() skips overwriting external main when conflict copy write fails.
+      await store.updateNote(note.id, { body: 'Internal v2 while conflict fails' });
+      expect(await fs.readFile(extMainPath, 'utf8')).toContain(
+        'External version must survive!',
+      );
+    } finally {
+      spy.mockRestore();
+    }
+
+    // Once external writes recover, reconcile preserves both versions cleanly.
+    await store.reconcileExternal();
+    const extFiles = (await fs.readdir(externalDir)).filter((f) => f.endsWith('.md'));
+    const combinedExt = (
+      await Promise.all(extFiles.map((f) => fs.readFile(path.join(externalDir, f), 'utf8')))
+    ).join('\n');
+    expect(combinedExt).toContain('External version must survive!');
+    expect(combinedExt).toContain('Internal v2 while conflict fails');
+  });
+
+  it('tracks externally renamed notes without creating duplicate files on update or delete', async () => {
+    const store = createStore({});
+    await store.init();
+
+    const note = await store.createNote({ title: 'Original Name', body: 'initial body' });
+    const renamedFileName = 'obsidian-renamed.md';
+    await fs.rename(
+      path.join(externalDir, note.fileName),
+      path.join(externalDir, renamedFileName),
+    );
+
+    const recon = await store.reconcileExternal();
+    expect(recon.conflicts).toHaveLength(0);
+
+    let extMdFiles = (await fs.readdir(externalDir)).filter((f) => f.endsWith('.md'));
+    expect(extMdFiles).toEqual([renamedFileName]);
+
+    await store.updateNote(note.id, { body: 'updated after rename' });
+    extMdFiles = (await fs.readdir(externalDir)).filter((f) => f.endsWith('.md'));
+    expect(extMdFiles).toEqual([renamedFileName]);
+    expect(
+      parseNoteFile(await fs.readFile(path.join(externalDir, renamedFileName), 'utf8')).body,
+    ).toBe('updated after rename');
+
+    await store.deleteNote(note.id);
+    extMdFiles = (await fs.readdir(externalDir)).filter((f) => f.endsWith('.md'));
+    expect(extMdFiles).toHaveLength(0);
+    expect(await fs.readdir(path.join(externalDir, '.islandbridge-trash'))).toContain(
+      renamedFileName,
+    );
+
+    const restored = await store.restoreNote(note.id);
+    expect(restored?.body).toBe('updated after rename');
+    extMdFiles = (await fs.readdir(externalDir)).filter((f) => f.endsWith('.md'));
+    expect(extMdFiles).toEqual([renamedFileName]);
+  });
+
+  it('propagates deletion of a previously synced conflict file instead of resurrecting it', async () => {
+    let currentExt: string | null = externalDir;
+    const offlineExt = path.join(tmpDir, 'offline-conflict-del');
+    const store = createStore({
+      getExternal: () => currentExt,
+      setExternal: async (dir) => {
+        currentExt = dir;
+      },
+    });
+    await store.init();
+
+    const note = await store.createNote({ title: 'Conflict Cleanup', body: 'base' });
+
+    // Create first conflict and resolve by deleting from externalDir.
+    currentExt = offlineExt;
+    await store.updateNote(note.id, { body: 'internal edit 1' });
+    const extPath = path.join(externalDir, note.fileName);
+    const parsed1 = parseNoteFile(await fs.readFile(extPath, 'utf8'));
+    await fs.writeFile(
+      extPath,
+      serializeNoteFile(
+        { ...parsed1.meta, updatedAt: '2026-12-27T03:00:00.000Z' },
+        'external edit 1',
+        parsed1.extraFrontmatter,
+      ),
+      'utf8',
+    );
+    currentExt = externalDir;
+    const recon1 = await store.reconcileExternal();
+    expect(recon1.conflicts).toHaveLength(1);
+    const conflict1 = recon1.conflicts[0]!;
+    expect(store.getConfig().conflictCount).toBe(1);
+
+    await fs.unlink(path.join(externalDir, conflict1));
+    await store.reconcileExternal();
+    expect(store.getConfig().conflictCount).toBe(0);
+    expect(await fs.readdir(internalDir)).not.toContain(conflict1);
+    expect(await fs.readdir(externalDir)).not.toContain(conflict1);
+    expect((await store.getNote(note.id))?.hasConflict).toBeUndefined();
+
+    // Create second conflict and resolve by deleting from internalDir.
+    currentExt = offlineExt;
+    await store.updateNote(note.id, { body: 'internal edit 2' });
+    const parsed2 = parseNoteFile(await fs.readFile(extPath, 'utf8'));
+    await fs.writeFile(
+      extPath,
+      serializeNoteFile(
+        { ...parsed2.meta, updatedAt: '2026-12-27T04:00:00.000Z' },
+        'external edit 2',
+        parsed2.extraFrontmatter,
+      ),
+      'utf8',
+    );
+    currentExt = externalDir;
+    const recon2 = await store.reconcileExternal();
+    expect(recon2.conflicts).toHaveLength(1);
+    const conflict2 = recon2.conflicts[0]!;
+
+    await fs.unlink(path.join(internalDir, conflict2));
+    await store.reconcileExternal();
+    expect(store.getConfig().conflictCount).toBe(0);
+    expect(await fs.readdir(internalDir)).not.toContain(conflict2);
+    expect(await fs.readdir(externalDir)).not.toContain(conflict2);
+  });
+
+  it('resets sync baselines on external folder switch and serializes chooseExternalFolder with saveAttachment', async () => {
+    const externalDirB = path.join(tmpDir, 'external-b');
+    await fs.mkdir(externalDirB, { recursive: true });
+
+    let currentExt: string | null = externalDir;
+    const store = createStore({
+      getExternal: () => currentExt,
+      setExternal: async (dir) => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        currentExt = dir;
+      },
+    });
+    await store.init();
+
+    const note = await store.createNote({
+      title: 'Switched Note',
+      body: 'Version from A',
+    });
+
+    // Seed externalDirB with the SAME note id but different body.
+    const originalRaw = await fs.readFile(path.join(externalDir, note.fileName), 'utf8');
+    const parsed = parseNoteFile(originalRaw);
+    await fs.writeFile(
+      path.join(externalDirB, note.fileName),
+      serializeNoteFile(
+        { ...parsed.meta, updatedAt: '2026-12-27T05:00:00.000Z' },
+        'Version from B',
+        parsed.extraFrontmatter,
+      ),
+      'utf8',
+    );
+
+    // Run chooseExternalFolder and saveAttachment concurrently.
+    const [cfg, { relPath }] = await Promise.all([
+      store.chooseExternalFolder(externalDirB),
+      store.saveAttachment(note.id, 'image/png', SAMPLE_PNG_BASE64),
+    ]);
+
+    expect(cfg.externalDir).toBe(path.resolve(externalDirB));
+    expect(cfg.conflictCount).toBe(1);
+
+    // Both versions must be preserved in both internalDir and externalDirB.
+    const intFiles = (await fs.readdir(internalDir)).filter((f) => f.endsWith('.md'));
+    const extBFiles = (await fs.readdir(externalDirB)).filter((f) => f.endsWith('.md'));
+    const intCombined = (
+      await Promise.all(intFiles.map((f) => fs.readFile(path.join(internalDir, f), 'utf8')))
+    ).join('\n');
+    const extBCombined = (
+      await Promise.all(extBFiles.map((f) => fs.readFile(path.join(externalDirB, f), 'utf8')))
+    ).join('\n');
+
+    expect(intCombined).toContain('Version from A');
+    expect(intCombined).toContain('Version from B');
+    expect(extBCombined).toContain('Version from A');
+    expect(extBCombined).toContain('Version from B');
+
+    // Attachment must exist in both internalDir and externalDirB.
+    const intAtt = await fs.readFile(path.join(internalDir, relPath));
+    const extBAtt = await fs.readFile(path.join(externalDirB, relPath));
+    expect(intAtt.equals(SAMPLE_PNG_BYTES)).toBe(true);
+    expect(extBAtt.equals(SAMPLE_PNG_BYTES)).toBe(true);
   });
 });

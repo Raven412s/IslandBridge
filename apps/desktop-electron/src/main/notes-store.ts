@@ -54,14 +54,25 @@ const EXT_TO_MIME: Record<string, string> = {
 
 interface SyncNoteRecord {
   fileName: string;
-  lastSyncedHash: string;
+  externalFileName?: string;
+  lastSyncedHash?: string;
   trashed?: boolean;
 }
 
 interface SyncStateFile {
   schemaVersion: number;
   lastSyncAt: string | null;
+  lastExternalDir: string | null;
   notes: Record<string, SyncNoteRecord>;
+  knownConflictFiles: Record<string, string>;
+}
+
+interface ScannedDirectory {
+  notes: Map<string, ScannedNote>;
+  duplicateNotes: ScannedNote[];
+  conflictFiles: string[];
+  conflictBases: Set<string>;
+  allNames: Set<string>;
 }
 
 interface ScannedNote {
@@ -256,7 +267,9 @@ export class NotesStore {
   private syncState: SyncStateFile = {
     schemaVersion: SCHEMA_VERSION,
     lastSyncAt: null,
+    lastExternalDir: null,
     notes: {},
+    knownConflictFiles: {},
   };
   private externalAvailable = false;
   private conflictCount = 0;
@@ -366,7 +379,11 @@ export class NotesStore {
 
       const externalSynced = await this.tryWriteExternalFile(fileName, raw);
       if (externalSynced) {
-        this.syncState.notes[id] = { fileName, lastSyncedHash: hash };
+        this.syncState.notes[id] = {
+          fileName,
+          externalFileName: fileName,
+          lastSyncedHash: hash,
+        };
         this.syncState.lastSyncAt = new Date().toISOString();
       }
       await this.saveSyncState();
@@ -429,11 +446,17 @@ export class NotesStore {
       const extDir = this.getExternalDir();
       const extReady = await this.updateExternalAvailability(extDir);
       if (extReady && extDir) {
-        const extFilePath = path.join(extDir, existing.fileName);
-        let conflictSaved = false;
+        const resolvedExt = await this.resolveExternalNoteFile(
+          path.resolve(extDir),
+          id,
+          existing.fileName,
+        );
+        const targetExtFileName = resolvedExt.fileName;
+        const extFilePath = path.join(extDir, targetExtFileName);
+        let skipExternalOverwrite = false;
 
         // Guard against clobbering an un-reconciled external edit before the watch debounce fires.
-        if (await fileExists(extFilePath)) {
+        if (resolvedExt.exists) {
           try {
             const extRaw = await fs.readFile(extFilePath, 'utf8');
             const extHash = sha256Hex(extRaw);
@@ -443,30 +466,34 @@ export class NotesStore {
               extHash !== nextHash &&
               (lastSyncedHash === undefined || extHash !== lastSyncedHash);
             if (externalDiverged) {
-              const conflictFileName = await this.preserveConflictCopy(
+              const { conflictFileName, externalWritten } = await this.preserveConflictCopy(
                 extDir,
-                id,
                 existing.fileName,
                 extRaw,
               );
               conflictBases.add(existing.fileName.replace(/\.md$/i, '').toLowerCase());
               this.emit({ type: 'conflict', noteId: id, conflictFileName });
-              conflictSaved = true;
+              if (!externalWritten) {
+                skipExternalOverwrite = true;
+              }
             }
           } catch {
-            // Fall through to tryWriteExternalFile, which will update externalAvailable if inaccessible.
+            // Never overwrite an external file we failed to inspect.
+            skipExternalOverwrite = true;
+            this.setExternalAvailable(false, extDir);
           }
         }
 
-        const externalSynced = await this.tryWriteExternalFile(existing.fileName, nextRaw);
-        if (externalSynced) {
-          this.syncState.notes[id] = {
-            fileName: existing.fileName,
-            lastSyncedHash: nextHash,
-          };
-          this.syncState.lastSyncAt = new Date().toISOString();
-        } else if (conflictSaved) {
-          await this.refreshCounts();
+        if (!skipExternalOverwrite) {
+          const externalSynced = await this.tryWriteExternalFile(targetExtFileName, nextRaw);
+          if (externalSynced) {
+            this.syncState.notes[id] = {
+              fileName: existing.fileName,
+              externalFileName: targetExtFileName,
+              lastSyncedHash: nextHash,
+            };
+            this.syncState.lastSyncAt = new Date().toISOString();
+          }
         }
       }
 
@@ -505,11 +532,21 @@ export class NotesStore {
       const extDir = this.getExternalDir();
       const extReady = await this.updateExternalAvailability(extDir);
       let externalTrashed = false;
+      let trashedExternalFileName = this.syncState.notes[id]?.externalFileName;
       if (extReady && extDir) {
-        const extSrc = path.join(extDir, existing.fileName);
-        if (await fileExists(extSrc)) {
+        const resolvedExt = await this.resolveExternalNoteFile(
+          path.resolve(extDir),
+          id,
+          existing.fileName,
+        );
+        if (resolvedExt.exists) {
+          trashedExternalFileName = resolvedExt.fileName;
+          const extSrc = path.join(extDir, resolvedExt.fileName);
           try {
-            await this.moveTrackedFile(extSrc, path.join(extDir, TRASH_DIR, existing.fileName));
+            await this.moveTrackedFile(
+              extSrc,
+              path.join(extDir, TRASH_DIR, resolvedExt.fileName),
+            );
             externalTrashed = true;
           } catch {
             this.setExternalAvailable(false, extDir);
@@ -522,6 +559,9 @@ export class NotesStore {
       const prevRecord = this.syncState.notes[id];
       this.syncState.notes[id] = {
         fileName: existing.fileName,
+        ...(trashedExternalFileName !== undefined
+          ? { externalFileName: trashedExternalFileName }
+          : {}),
         lastSyncedHash: externalTrashed
           ? existing.hash
           : prevRecord?.lastSyncedHash ?? existing.hash,
@@ -572,23 +612,40 @@ export class NotesStore {
       }
 
       let externalSynced = false;
+      let restoredExternalFileName: string | undefined;
       if (extReady && extDir) {
-        const extTrashPath = path.join(extDir, TRASH_DIR, trashed.fileName);
-        if (await fileExists(extTrashPath)) {
+        const extDirResolved = path.resolve(extDir);
+        const extTrashDir = path.join(extDirResolved, TRASH_DIR);
+        const [{ notes: trashedExtNotes }, { allNames: activeExtNames }] = await Promise.all([
+          this.scanNoteDirectory(extTrashDir, this.getPreferredExternalFileNames()),
+          this.scanNoteDirectory(extDirResolved, this.getPreferredExternalFileNames()),
+        ]);
+        const trashedExt = trashedExtNotes.get(id);
+        const preferredExtName =
+          trashedExt?.fileName ??
+          this.syncState.notes[id]?.externalFileName ??
+          targetFileName;
+        restoredExternalFileName = makeUniqueFileName(preferredExtName, activeExtNames);
+
+        if (trashedExt) {
           try {
-            await this.moveTrackedFile(extTrashPath, path.join(extDir, targetFileName));
+            await this.moveTrackedFile(
+              path.join(extTrashDir, trashedExt.fileName),
+              path.join(extDirResolved, restoredExternalFileName),
+            );
             externalSynced = true;
           } catch {
-            externalSynced = await this.tryWriteExternalFile(targetFileName, trashed.raw);
+            externalSynced = await this.tryWriteExternalFile(restoredExternalFileName, trashed.raw);
           }
         } else {
-          externalSynced = await this.tryWriteExternalFile(targetFileName, trashed.raw);
+          externalSynced = await this.tryWriteExternalFile(restoredExternalFileName, trashed.raw);
         }
       }
 
-      if (externalSynced) {
+      if (externalSynced && restoredExternalFileName !== undefined) {
         this.syncState.notes[id] = {
           fileName: targetFileName,
+          externalFileName: restoredExternalFileName,
           lastSyncedHash: trashed.hash,
         };
         this.syncState.lastSyncAt = new Date().toISOString();
@@ -642,28 +699,31 @@ export class NotesStore {
     mimeType: string,
     bytesBase64: string,
   ): Promise<{ relPath: string }> {
-    if (typeof noteId !== 'string' || !NOTE_ID_SAFE_RE.test(noteId)) {
-      throw new Error(`Invalid noteId for attachment: ${noteId}`);
-    }
-    const normalizedMime = mimeType.split(';')[0]?.trim().toLowerCase() ?? '';
-    const ext = MIME_TO_EXT[normalizedMime] ?? 'bin';
-    const bytes = Buffer.from(bytesBase64, 'base64');
-    const hash12 = sha256Hex(bytes).slice(0, 12);
-    const fileName = `${noteId}-${hash12}.${ext}`;
-    const relPath = `${ATTACHMENTS_DIR}/${fileName}`;
+    return this.enqueue(async () => {
+      await this.ensureInternalDirs();
+      if (typeof noteId !== 'string' || !NOTE_ID_SAFE_RE.test(noteId)) {
+        throw new Error(`Invalid noteId for attachment: ${noteId}`);
+      }
+      const normalizedMime = mimeType.split(';')[0]?.trim().toLowerCase() ?? '';
+      const ext = MIME_TO_EXT[normalizedMime] ?? 'bin';
+      const bytes = Buffer.from(bytesBase64, 'base64');
+      const hash12 = sha256Hex(bytes).slice(0, 12);
+      const fileName = `${noteId}-${hash12}.${ext}`;
+      const relPath = `${ATTACHMENTS_DIR}/${fileName}`;
 
-    await this.writeTrackedFile(
-      path.join(this.internalDir, ATTACHMENTS_DIR, fileName),
-      bytes,
-    );
+      await this.writeTrackedFile(
+        path.join(this.internalDir, ATTACHMENTS_DIR, fileName),
+        bytes,
+      );
 
-    const extDir = this.getExternalDir();
-    const extReady = await this.updateExternalAvailability(extDir);
-    if (extReady && extDir) {
-      await this.tryWriteExternalFile(path.join(ATTACHMENTS_DIR, fileName), bytes);
-    }
+      const extDir = this.getExternalDir();
+      const extReady = await this.updateExternalAvailability(extDir);
+      if (extReady && extDir) {
+        await this.tryWriteExternalFile(path.join(ATTACHMENTS_DIR, fileName), bytes);
+      }
 
-    return { relPath };
+      return { relPath };
+    });
   }
 
   async readAttachmentDataUrl(relPath: string): Promise<string | null> {
@@ -722,15 +782,26 @@ export class NotesStore {
   }
 
   async chooseExternalFolder(dir: string): Promise<NotesConfig> {
-    const trimmed = dir.trim();
-    if (!trimmed) {
-      throw new Error('External notes folder path must not be empty');
-    }
-    const resolved = path.resolve(trimmed);
-    await fs.mkdir(resolved, { recursive: true });
-    await this.setExternalDir(resolved);
-    await this.reconcileExternal();
-    return this.getConfig();
+    return this.enqueue(async () => {
+      await this.ensureInternalDirs();
+      const trimmed = dir.trim();
+      if (!trimmed) {
+        throw new Error('External notes folder path must not be empty');
+      }
+      const resolved = path.resolve(trimmed);
+      await fs.mkdir(resolved, { recursive: true });
+      const prevExternal = this.syncState.lastExternalDir;
+      await this.setExternalDir(resolved);
+      if (
+        prevExternal !== null &&
+        normalizeWatchKey(prevExternal) !== normalizeWatchKey(resolved)
+      ) {
+        this.resetExternalSyncBaselines();
+      }
+      this.closeWatcher();
+      await this.reconcileExternalInternal();
+      return this.getConfig();
+    });
   }
 
   async reconcileExternal(): Promise<{ imported: string[]; conflicts: string[] }> {
@@ -790,16 +861,73 @@ export class NotesStore {
           schemaVersion:
             typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : SCHEMA_VERSION,
           lastSyncAt: typeof parsed.lastSyncAt === 'string' ? parsed.lastSyncAt : null,
+          lastExternalDir:
+            typeof parsed.lastExternalDir === 'string' ? parsed.lastExternalDir : null,
           notes: { ...parsed.notes },
+          knownConflictFiles:
+            parsed.knownConflictFiles && typeof parsed.knownConflictFiles === 'object'
+              ? { ...parsed.knownConflictFiles }
+              : {},
         };
       }
     } catch {
       this.syncState = {
         schemaVersion: SCHEMA_VERSION,
         lastSyncAt: null,
+        lastExternalDir: null,
         notes: {},
+        knownConflictFiles: {},
       };
     }
+  }
+
+  private resetExternalSyncBaselines(): void {
+    for (const rec of Object.values(this.syncState.notes)) {
+      delete rec.lastSyncedHash;
+      delete rec.externalFileName;
+    }
+    this.syncState.knownConflictFiles = {};
+  }
+
+  private getPreferredExternalFileNames(): Map<string, string> {
+    const preferred = new Map<string, string>();
+    for (const [id, rec] of Object.entries(this.syncState.notes)) {
+      if (rec.externalFileName) {
+        preferred.set(id, rec.externalFileName);
+      }
+    }
+    return preferred;
+  }
+
+  private async resolveExternalNoteFile(
+    extDir: string,
+    id: string,
+    fallbackFileName: string,
+  ): Promise<{ fileName: string; exists: boolean }> {
+    const recorded = this.syncState.notes[id]?.externalFileName;
+    if (recorded) {
+      const recordedPath = path.join(extDir, recorded);
+      if (await fileExists(recordedPath)) {
+        try {
+          const raw = await fs.readFile(recordedPath, 'utf8');
+          const resolvedId = extractExplicitNoteId(raw) ?? deriveExternalFallbackId(recorded);
+          if (resolvedId === id) {
+            return { fileName: recorded, exists: true };
+          }
+        } catch {
+          // Fall through to full scan so unreadable/racy files are resolved safely.
+        }
+      }
+    }
+
+    const scan = await this.scanNoteDirectory(extDir, this.getPreferredExternalFileNames());
+    const found = scan.notes.get(id);
+    if (found) {
+      return { fileName: found.fileName, exists: true };
+    }
+
+    const candidate = recorded ?? fallbackFileName;
+    return { fileName: makeUniqueFileName(candidate, scan.allNames), exists: false };
   }
 
   private async saveSyncState(): Promise<void> {
@@ -926,13 +1054,12 @@ export class NotesStore {
     }
   }
 
-  private async scanNoteDirectory(dirPath: string): Promise<{
-    notes: Map<string, ScannedNote>;
-    conflictFiles: string[];
-    conflictBases: Set<string>;
-    allNames: Set<string>;
-  }> {
+  private async scanNoteDirectory(
+    dirPath: string,
+    preferredFileNames?: Map<string, string>,
+  ): Promise<ScannedDirectory> {
     const notes = new Map<string, ScannedNote>();
+    const duplicateNotes: ScannedNote[] = [];
     const conflictFiles: string[] = [];
     const conflictBases = new Set<string>();
     const allNames = new Set<string>();
@@ -941,7 +1068,7 @@ export class NotesStore {
     try {
       entries = await fs.readdir(dirPath, { withFileTypes: true });
     } catch {
-      return { notes, conflictFiles, conflictBases, allNames };
+      return { notes, duplicateNotes, conflictFiles, conflictBases, allNames };
     }
 
     const mdNames = entries
@@ -973,20 +1100,33 @@ export class NotesStore {
             ? stat.birthtime.toISOString()
             : stat.mtime.toISOString();
         const mtimeIso = stat.mtime.toISOString();
-        notes.set(id, {
+        const scanned: ScannedNote = {
           id,
           fileName,
           raw,
           hash: sha256Hex(raw),
           birthtimeIso,
           mtimeIso,
-        });
+        };
+
+        const existing = notes.get(id);
+        if (!existing) {
+          notes.set(id, scanned);
+        } else {
+          const preferred = preferredFileNames?.get(id)?.toLowerCase();
+          if (preferred && fileName.toLowerCase() === preferred) {
+            duplicateNotes.push(existing);
+            notes.set(id, scanned);
+          } else {
+            duplicateNotes.push(scanned);
+          }
+        }
       } catch {
         // Skip unreadable or transiently replaced files; next reconcile will retry.
       }
     }
 
-    return { notes, conflictFiles, conflictBases, allNames };
+    return { notes, duplicateNotes, conflictFiles, conflictBases, allNames };
   }
 
   private async getConflictBases(dirPath: string): Promise<Set<string>> {
@@ -1014,22 +1154,23 @@ export class NotesStore {
 
   private async preserveConflictCopy(
     externalDir: string,
-    noteId: string,
     preferredFileName: string,
     externalRaw: string,
-  ): Promise<string> {
+  ): Promise<{ conflictFileName: string; externalWritten: boolean }> {
     const [intScan, extScan] = await Promise.all([
       this.scanNoteDirectory(this.internalDir),
-      this.scanNoteDirectory(externalDir),
+      this.scanNoteDirectory(externalDir, this.getPreferredExternalFileNames()),
     ]);
     const existingNames = new Set([...intScan.allNames, ...extScan.allNames]);
     const conflictFileName = makeConflictFileName(preferredFileName, existingNames);
 
     // Always write the conflict copy to both dirs FIRST so a crash never loses the external edit.
     await this.writeTrackedFile(path.join(this.internalDir, conflictFileName), externalRaw);
-    await this.tryWriteExternalFile(conflictFileName, externalRaw);
-    void noteId;
-    return conflictFileName;
+    const externalWritten = await this.tryWriteExternalFile(conflictFileName, externalRaw);
+    if (externalWritten) {
+      this.syncState.knownConflictFiles[conflictFileName.toLowerCase()] = sha256Hex(externalRaw);
+    }
+    return { conflictFileName, externalWritten };
   }
 
   private async reconcileExternalInternal(): Promise<{
@@ -1047,18 +1188,29 @@ export class NotesStore {
     }
 
     const extDir = path.resolve(extDirRaw);
+    if (
+      this.syncState.lastExternalDir !== null &&
+      normalizeWatchKey(this.syncState.lastExternalDir) !== normalizeWatchKey(extDir)
+    ) {
+      this.resetExternalSyncBaselines();
+      this.closeWatcher();
+    }
+    this.syncState.lastExternalDir = extDir;
+
     await fs.mkdir(path.join(extDir, ATTACHMENTS_DIR), { recursive: true }).catch(() => {});
     this.ensureWatcher(extDir);
 
+    const preferredExtNames = this.getPreferredExternalFileNames();
     const [intScan, extScan, intTrashScan, extTrashScan] = await Promise.all([
       this.scanNoteDirectory(this.internalDir),
-      this.scanNoteDirectory(extDir),
+      this.scanNoteDirectory(extDir, preferredExtNames),
       this.scanNoteDirectory(path.join(this.internalDir, TRASH_DIR)),
-      this.scanNoteDirectory(path.join(extDir, TRASH_DIR)),
+      this.scanNoteDirectory(path.join(extDir, TRASH_DIR), preferredExtNames),
     ]);
 
     const usedIntNames = new Set(intScan.allNames);
     const usedExtNames = new Set(extScan.allNames);
+    const createdConflictKeys = new Set<string>();
     const allIds = new Set<string>([
       ...intScan.notes.keys(),
       ...extScan.notes.keys(),
@@ -1073,12 +1225,16 @@ export class NotesStore {
         if (intNote.hash === extNote.hash) {
           this.syncState.notes[id] = {
             fileName: intNote.fileName,
+            externalFileName: extNote.fileName,
             lastSyncedHash: intNote.hash,
           };
           continue;
         }
 
-        const hasBaseline = syncRec !== undefined && !syncRec.trashed;
+        const hasBaseline =
+          syncRec !== undefined &&
+          !syncRec.trashed &&
+          syncRec.lastSyncedHash !== undefined;
         const intChanged = !hasBaseline || intNote.hash !== syncRec.lastSyncedHash;
         const extChanged = !hasBaseline || extNote.hash !== syncRec.lastSyncedHash;
 
@@ -1090,6 +1246,7 @@ export class NotesStore {
           );
           this.syncState.notes[id] = {
             fileName: intNote.fileName,
+            externalFileName: extNote.fileName,
             lastSyncedHash: extNote.hash,
           };
           imported.push(id);
@@ -1104,39 +1261,52 @@ export class NotesStore {
           if (synced) {
             this.syncState.notes[id] = {
               fileName: intNote.fileName,
+              externalFileName: extNote.fileName,
               lastSyncedHash: intNote.hash,
             };
           }
         } else {
           // Both sides changed (or merging colliding IDs without a baseline): preserve BOTH.
-          const conflictFileName = await this.preserveConflictCopy(
+          const { conflictFileName, externalWritten } = await this.preserveConflictCopy(
             extDir,
-            id,
             intNote.fileName,
             extNote.raw,
           );
+          createdConflictKeys.add(conflictFileName.toLowerCase());
           usedIntNames.add(conflictFileName.toLowerCase());
-          usedExtNames.add(conflictFileName.toLowerCase());
           intScan.conflictBases.add(intNote.fileName.replace(/\.md$/i, '').toLowerCase());
           conflicts.push(conflictFileName);
 
-          const synced = await this.tryWriteExternalFile(extNote.fileName, intNote.raw);
-          if (synced) {
-            this.syncState.notes[id] = {
-              fileName: intNote.fileName,
-              lastSyncedHash: intNote.hash,
-            };
+          if (externalWritten) {
+            usedExtNames.add(conflictFileName.toLowerCase());
+            const synced = await this.tryWriteExternalFile(extNote.fileName, intNote.raw);
+            if (synced) {
+              this.syncState.notes[id] = {
+                fileName: intNote.fileName,
+                externalFileName: extNote.fileName,
+                lastSyncedHash: intNote.hash,
+              };
+            }
           }
           this.emit({ type: 'conflict', noteId: id, conflictFileName });
         }
       } else if (!intNote && extNote) {
         const trashedInt = intTrashScan.notes.get(id);
-        if (syncRec?.trashed && trashedInt && extNote.hash === syncRec.lastSyncedHash) {
+        if (
+          syncRec?.trashed &&
+          syncRec.lastSyncedHash !== undefined &&
+          trashedInt &&
+          extNote.hash === syncRec.lastSyncedHash
+        ) {
           // Deferred trash from when external was offline and external copy wasn't modified.
           await this.moveTrackedFile(
             path.join(extDir, extNote.fileName),
             path.join(extDir, TRASH_DIR, extNote.fileName),
           ).catch(() => {});
+          this.syncState.notes[id] = {
+            ...syncRec,
+            externalFileName: extNote.fileName,
+          };
           continue;
         }
 
@@ -1149,6 +1319,7 @@ export class NotesStore {
         );
         this.syncState.notes[id] = {
           fileName: targetFileName,
+          externalFileName: extNote.fileName,
           lastSyncedHash: extNote.hash,
         };
         imported.push(id);
@@ -1159,7 +1330,13 @@ export class NotesStore {
         this.emit({ type: 'updated', note: toSummary(doc) });
       } else if (intNote && !extNote) {
         const trashedExt = extTrashScan.notes.get(id);
-        if (syncRec && !syncRec.trashed && trashedExt && intNote.hash === syncRec.lastSyncedHash) {
+        if (
+          syncRec &&
+          !syncRec.trashed &&
+          syncRec.lastSyncedHash !== undefined &&
+          trashedExt &&
+          intNote.hash === syncRec.lastSyncedHash
+        ) {
           // Note was soft-deleted externally and internal wasn't modified.
           await this.moveTrackedFile(
             path.join(this.internalDir, intNote.fileName),
@@ -1167,6 +1344,7 @@ export class NotesStore {
           );
           this.syncState.notes[id] = {
             fileName: intNote.fileName,
+            externalFileName: trashedExt.fileName,
             lastSyncedHash: intNote.hash,
             trashed: true,
           };
@@ -1175,42 +1353,26 @@ export class NotesStore {
         }
 
         // Internal-only note (or deleted unexpectedly outside trash): push to external so notes are never lost.
-        const targetFileName = makeUniqueFileName(intNote.fileName, usedExtNames);
+        const preferredExtTarget = syncRec?.externalFileName ?? intNote.fileName;
+        const targetFileName = makeUniqueFileName(preferredExtTarget, usedExtNames);
         usedExtNames.add(targetFileName.toLowerCase());
         const synced = await this.tryWriteExternalFile(targetFileName, intNote.raw);
         if (synced) {
           this.syncState.notes[id] = {
             fileName: intNote.fileName,
+            externalFileName: targetFileName,
             lastSyncedHash: intNote.hash,
           };
         }
       }
     }
 
-    // Mirror any conflict files discovered on only one side.
-    const intConflictSet = new Set(intScan.conflictFiles.map((f) => f.toLowerCase()));
-    const extConflictSet = new Set(extScan.conflictFiles.map((f) => f.toLowerCase()));
-    for (const conflictFile of extScan.conflictFiles) {
-      if (!intConflictSet.has(conflictFile.toLowerCase())) {
-        try {
-          const raw = await fs.readFile(path.join(extDir, conflictFile), 'utf8');
-          await this.writeTrackedFile(path.join(this.internalDir, conflictFile), raw);
-        } catch {
-          // Ignore transient read errors.
-        }
-      }
-    }
-    for (const conflictFile of intScan.conflictFiles) {
-      if (!extConflictSet.has(conflictFile.toLowerCase())) {
-        try {
-          const raw = await fs.readFile(path.join(this.internalDir, conflictFile), 'utf8');
-          await this.tryWriteExternalFile(conflictFile, raw);
-        } catch {
-          // Ignore transient read errors.
-        }
-      }
-    }
-
+    await this.reconcileConflictFiles(
+      extDir,
+      intScan.conflictFiles,
+      extScan.conflictFiles,
+      createdConflictKeys,
+    );
     await this.syncAttachments(extDir);
 
     if (this.externalAvailable) {
@@ -1220,6 +1382,86 @@ export class NotesStore {
     await this.refreshCounts();
 
     return { imported, conflicts };
+  }
+
+  private async reconcileConflictFiles(
+    extDir: string,
+    intConflictFiles: string[],
+    extConflictFiles: string[],
+    skipKeys: Set<string>,
+  ): Promise<void> {
+    const intConflictMap = new Map<string, string>();
+    for (const fileName of intConflictFiles) {
+      intConflictMap.set(fileName.toLowerCase(), fileName);
+    }
+    const extConflictMap = new Map<string, string>();
+    for (const fileName of extConflictFiles) {
+      extConflictMap.set(fileName.toLowerCase(), fileName);
+    }
+
+    const allKeys = new Set<string>([
+      ...intConflictMap.keys(),
+      ...extConflictMap.keys(),
+      ...Object.keys(this.syncState.knownConflictFiles),
+    ]);
+
+    for (const key of allKeys) {
+      if (skipKeys.has(key)) {
+        continue;
+      }
+      const intName = intConflictMap.get(key);
+      const extName = extConflictMap.get(key);
+      const wasSynced = key in this.syncState.knownConflictFiles;
+
+      if (intName && extName) {
+        try {
+          const raw = await fs.readFile(path.join(this.internalDir, intName));
+          this.syncState.knownConflictFiles[key] = sha256Hex(raw);
+        } catch {
+          // Leave existing entry untouched on transient read error.
+        }
+      } else if (!intName && extName) {
+        if (wasSynced) {
+          // Previously synced conflict file was deleted internally; propagate deletion instead of resurrecting.
+          try {
+            await this.unlinkTrackedFile(path.join(extDir, extName));
+            delete this.syncState.knownConflictFiles[key];
+          } catch {
+            // Keep entry so deletion retries if external is temporarily busy.
+          }
+        } else {
+          try {
+            const raw = await fs.readFile(path.join(extDir, extName), 'utf8');
+            await this.writeTrackedFile(path.join(this.internalDir, extName), raw);
+            this.syncState.knownConflictFiles[key] = sha256Hex(raw);
+          } catch {
+            // Ignore transient read errors.
+          }
+        }
+      } else if (intName && !extName) {
+        if (wasSynced) {
+          // Previously synced conflict file was deleted externally; propagate deletion instead of resurrecting.
+          try {
+            await this.unlinkTrackedFile(path.join(this.internalDir, intName));
+            delete this.syncState.knownConflictFiles[key];
+          } catch {
+            // Keep entry so deletion retries on next reconcile.
+          }
+        } else {
+          try {
+            const raw = await fs.readFile(path.join(this.internalDir, intName), 'utf8');
+            const synced = await this.tryWriteExternalFile(intName, raw);
+            if (synced) {
+              this.syncState.knownConflictFiles[key] = sha256Hex(raw);
+            }
+          } catch {
+            // Ignore transient read errors.
+          }
+        }
+      } else {
+        delete this.syncState.knownConflictFiles[key];
+      }
+    }
   }
 
   private async syncAttachments(extDir: string): Promise<void> {
