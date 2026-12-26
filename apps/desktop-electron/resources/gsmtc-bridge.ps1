@@ -77,9 +77,35 @@ function Write-MediaStateJson {
     [Console]::Out.Flush()
 }
 
+$randomAccessStreamType = [Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
+$asStreamMethod = [System.IO.WindowsRuntimeStreamExtensions].GetMethod('AsStream', [type[]]@($randomAccessStreamType))
+
+function Get-ImageMimeFromBytes {
+    param([byte[]] $Bytes)
+    if ($null -eq $Bytes -or $Bytes.Length -lt 4) {
+        return 'image/png'
+    }
+    if ($Bytes[0] -eq 0x89 -and $Bytes[1] -eq 0x50 -and $Bytes[2] -eq 0x4E -and $Bytes[3] -eq 0x47) {
+        return 'image/png'
+    }
+    if ($Bytes[0] -eq 0xFF -and $Bytes[1] -eq 0xD8 -and $Bytes[2] -eq 0xFF) {
+        return 'image/jpeg'
+    }
+    if ($Bytes[0] -eq 0x47 -and $Bytes[1] -eq 0x49 -and $Bytes[2] -eq 0x46 -and $Bytes[3] -eq 0x38) {
+        return 'image/gif'
+    }
+    if ($Bytes.Length -ge 12 -and $Bytes[0] -eq 0x52 -and $Bytes[1] -eq 0x49 -and $Bytes[2] -eq 0x46 -and $Bytes[3] -eq 0x46 -and $Bytes[8] -eq 0x57 -and $Bytes[9] -eq 0x45 -and $Bytes[10] -eq 0x42 -and $Bytes[11] -eq 0x50) {
+        return 'image/webp'
+    }
+    if ($Bytes[0] -eq 0x42 -and $Bytes[1] -eq 0x4D) {
+        return 'image/bmp'
+    }
+    return 'image/png'
+}
+
 function Convert-ThumbnailToDataUrl {
     param($ThumbnailRef)
-    if ($null -eq $ThumbnailRef) {
+    if ($null -eq $ThumbnailRef -or $null -eq $asStreamMethod) {
         return $null
     }
     $winStream = $null
@@ -90,15 +116,7 @@ function Convert-ThumbnailToDataUrl {
         if ($null -eq $winStream) {
             return $null
         }
-        $mimeType = 'image/png'
-        $rawContentType = $winStream.ContentType
-        if (-not [string]::IsNullOrWhiteSpace($rawContentType)) {
-            $candidate = ([string]$rawContentType).Split(';')[0].Trim().ToLowerInvariant()
-            if ($candidate.StartsWith('image/')) {
-                $mimeType = $candidate
-            }
-        }
-        $netStream = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($winStream)
+        $netStream = $asStreamMethod.Invoke($null, @($winStream))
         $memStream = New-Object System.IO.MemoryStream
         $buffer = New-Object byte[] 16384
         $totalBytes = 0
@@ -117,14 +135,28 @@ function Convert-ThumbnailToDataUrl {
         if ($totalBytes -eq 0) {
             return $null
         }
-        $base64 = [Convert]::ToBase64String($memStream.ToArray())
+        $bytes = $memStream.ToArray()
+        $mimeType = Get-ImageMimeFromBytes -Bytes $bytes
+        $base64 = [Convert]::ToBase64String($bytes)
         return "data:$mimeType;base64,$base64"
     } catch {
         return $null
     } finally {
-        if ($null -ne $memStream) { $memStream.Dispose() }
-        if ($null -ne $netStream) { $netStream.Dispose() }
-        if ($null -ne $winStream) { $winStream.Dispose() }
+        if ($null -ne $memStream) {
+            try { $memStream.Dispose() } catch {}
+        }
+        if ($null -ne $netStream) {
+            try { $netStream.Dispose() } catch {}
+        }
+        if ($null -ne $winStream) {
+            try {
+                if ($winStream -is [System.IDisposable]) {
+                    ([System.IDisposable]$winStream).Dispose()
+                } elseif ([System.Runtime.InteropServices.Marshal]::IsComObject($winStream)) {
+                    [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($winStream)
+                }
+            } catch {}
+        }
     }
 }
 

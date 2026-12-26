@@ -452,6 +452,9 @@ describe('MediaBridge', () => {
 
     expect(source).toContain('GetSessions()');
     expect(source).toContain('Select-ActiveMediaSession');
+    expect(source).toContain('Get-ImageMimeFromBytes');
+    expect(source).toContain('ReleaseComObject');
+    expect(source).not.toContain('if ($null -ne $winStream) { $winStream.Dispose() }');
     expect(source).toMatch(/opera/i);
 
     if (process.platform === 'win32') {

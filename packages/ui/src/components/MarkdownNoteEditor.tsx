@@ -3,9 +3,23 @@ import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { copyToClipboard, isSafeHttpUrl } from '../utils/format';
 import { IconCheck, IconCopy, IconPin, IconTrash } from './Icons';
 
+export type NoteColorId = 'default' | 'blue' | 'green' | 'amber' | 'rose' | 'purple';
+
+export const NOTE_COLORS: ReadonlyArray<{ id: NoteColorId; label: string }> = [
+  { id: 'default', label: 'Obsidian' },
+  { id: 'blue', label: 'Sapphire' },
+  { id: 'green', label: 'Sage' },
+  { id: 'amber', label: 'Amber' },
+  { id: 'rose', label: 'Rose' },
+  { id: 'purple', label: 'Plum' },
+];
+
 export interface MarkdownNoteEditorProps {
   note: NoteDocument;
   saving?: boolean;
+  color?: NoteColorId;
+  onChangeColor?: (color: NoteColorId) => void;
+  onBack?: () => void;
   onChangeTitle: (noteId: string, title: string) => void;
   onChangeBody: (
     noteId: string,
@@ -268,6 +282,9 @@ type ViewMode = 'split' | 'edit' | 'preview';
 export function MarkdownNoteEditor({
   note,
   saving,
+  color = 'default',
+  onChangeColor,
+  onBack,
   onChangeTitle,
   onChangeBody,
   onTogglePin,
@@ -278,6 +295,22 @@ export function MarkdownNoteEditor({
 }: MarkdownNoteEditorProps) {
   const [viewMode, setViewMode] = useState<ViewMode>('split');
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const insertSnippet = (snippet: string): void => {
+    const el = textareaRef.current;
+    const targetNoteId = note.id;
+    const start = el?.selectionStart ?? note.body.length;
+    const end = el?.selectionEnd ?? note.body.length;
+    onChangeBody(
+      targetNoteId,
+      (prev) => {
+        const prefix = start > 0 && prev[start - 1] !== '\n' ? '\n' : '';
+        return `${prev.slice(0, start)}${prefix}${snippet}${prev.slice(end)}`;
+      },
+      false,
+    );
+    window.requestAnimationFrame(() => el?.focus());
+  };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>): void => {
     const items = e.clipboardData?.items;
@@ -317,8 +350,8 @@ export function MarkdownNoteEditor({
 
   return (
     <div
-      className="ib-stack"
-      style={{ gap: 7, minWidth: 0 }}
+      className="ib-keep-editor"
+      data-color={color}
       onFocusCapture={() => onFocusChange(true)}
       onBlurCapture={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
@@ -326,58 +359,71 @@ export function MarkdownNoteEditor({
         }
       }}
     >
-      <div className="ib-row" style={{ gap: 6 }}>
-        <input
-          type="text"
-          className="ib-input"
-          aria-label="Note title"
-          value={note.title}
-          placeholder="Note title…"
-          onChange={(e) => onChangeTitle(note.id, e.target.value)}
-        />
-        <button
-          type="button"
-          className={`ib-icon-btn ${note.pinned ? 'ib-chip--accent' : ''}`}
-          aria-label={note.pinned ? 'Unpin note' : 'Pin note'}
-          title={note.pinned ? 'Unpin note' : 'Pin note'}
-          onClick={onTogglePin}
-        >
-          <IconPin size={14} />
-        </button>
-        <button
-          type="button"
-          className="ib-icon-btn"
-          aria-label="Delete note"
-          title="Delete note"
-          onClick={onDelete}
-        >
-          <IconTrash size={14} />
-        </button>
+      <div className="ib-row ib-row--between" style={{ gap: 8 }}>
+        <div className="ib-row" style={{ gap: 6 }}>
+          {onBack && (
+            <button
+              type="button"
+              className="ib-btn ib-btn--sm"
+              aria-label="Back to notes"
+              onClick={onBack}
+            >
+              ← Back
+            </button>
+          )}
+          <span className="ib-subtle">{saving ? 'Saving…' : 'Saved'}</span>
+        </div>
+
+        <div className="ib-row" style={{ gap: 4 }}>
+          <div className="ib-segmented" role="group" aria-label="Editor view">
+            {(['split', 'edit', 'preview'] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                data-active={viewMode === mode}
+                onClick={() => setViewMode(mode)}
+              >
+                {mode === 'split' ? 'Split' : mode === 'edit' ? 'Edit' : 'Preview'}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            className={`ib-icon-btn ${note.pinned ? 'ib-icon-btn--active' : ''}`}
+            aria-label={note.pinned ? 'Unpin note' : 'Pin note'}
+            title={note.pinned ? 'Unpin note' : 'Pin note'}
+            onClick={onTogglePin}
+          >
+            <IconPin size={14} />
+          </button>
+          <button
+            type="button"
+            className="ib-icon-btn"
+            aria-label="Delete note"
+            title="Delete note"
+            onClick={onDelete}
+          >
+            <IconTrash size={14} />
+          </button>
+        </div>
       </div>
 
-      <div className="ib-row ib-row--between">
-        <div className="ib-segmented" role="group" aria-label="Editor view">
-          {(['split', 'edit', 'preview'] as const).map((mode) => (
-            <button
-              key={mode}
-              type="button"
-              data-active={viewMode === mode}
-              onClick={() => setViewMode(mode)}
-            >
-              {mode === 'split' ? 'Split' : mode === 'edit' ? 'Edit' : 'Preview'}
-            </button>
-          ))}
-        </div>
-        <span className="ib-subtle">{saving ? 'Saving…' : 'Saved'}</span>
-      </div>
+      <input
+        type="text"
+        className="ib-keep-editor__title"
+        aria-label="Note title"
+        value={note.title}
+        placeholder="Title"
+        onChange={(e) => onChangeTitle(note.id, e.target.value)}
+      />
 
       {viewMode !== 'preview' && (
         <textarea
           ref={textareaRef}
-          className="ib-textarea"
+          className="ib-keep-editor__body"
           aria-label="Note body"
           value={note.body}
-          placeholder="Write Markdown, - [ ] checklists, ```code```, or paste screenshots…"
+          placeholder="Take a note… (Markdown, - [ ] checklists, ```code```, or Ctrl+V image)"
           onChange={(e) => onChangeBody(note.id, e.target.value, false)}
           onPaste={handlePaste}
         />
@@ -401,6 +447,42 @@ export function MarkdownNoteEditor({
           )}
         </div>
       )}
+
+      <div className="ib-keep-editor__toolbar">
+        <div className="ib-row" style={{ gap: 4 }}>
+          <button
+            type="button"
+            className="ib-btn ib-btn--sm"
+            onClick={() => insertSnippet('- [ ] ')}
+          >
+            + Checklist
+          </button>
+          <button
+            type="button"
+            className="ib-btn ib-btn--sm"
+            onClick={() => insertSnippet('```\n\n```\n')}
+          >
+            &lt;/&gt; Code
+          </button>
+        </div>
+
+        {onChangeColor && (
+          <div className="ib-row" style={{ gap: 5 }} role="group" aria-label="Note color">
+            {NOTE_COLORS.map((c) => (
+              <button
+                key={c.id}
+                type="button"
+                className="ib-keep-swatch"
+                data-color={c.id}
+                data-active={color === c.id}
+                title={c.label}
+                aria-label={c.label}
+                onClick={() => onChangeColor(c.id)}
+              />
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

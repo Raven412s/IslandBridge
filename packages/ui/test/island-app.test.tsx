@@ -498,6 +498,7 @@ describe('IslandApp', () => {
 
     fireEvent.click(await screen.findByTestId('compact-pill'));
     fireEvent.click(await screen.findByRole('tab', { name: /Notes/i }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Open note Windows Note' }));
 
     expect(await screen.findByRole('heading', { level: 1, name: 'Title' })).toBeInTheDocument();
     const checkbox = await screen.findByRole('checkbox', { name: 'Task' });
@@ -564,6 +565,7 @@ describe('IslandApp', () => {
 
     fireEvent.click(await screen.findByTestId('compact-pill'));
     fireEvent.click(await screen.findByRole('tab', { name: /Notes/i }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Open note Screenshot Note' }));
 
     const img = await screen.findByRole('img', { name: 'shot' });
     expect(img).toHaveAttribute('src', imgDataUrl);
@@ -634,6 +636,7 @@ describe('IslandApp', () => {
 
       fireEvent.click(await screen.findByTestId('compact-pill'));
       fireEvent.click(await screen.findByRole('tab', { name: /Notes/i }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Open note Note A' }));
 
       const editorA = (await screen.findByRole('textbox', {
         name: /Note body/i,
@@ -669,7 +672,8 @@ describe('IslandApp', () => {
       });
       await waitFor(() => expect(mock.bridge.saveAttachment).toHaveBeenCalledTimes(2));
 
-      fireEvent.click(screen.getByRole('button', { name: /Note B/i }));
+      fireEvent.click(screen.getByRole('button', { name: /Back to notes/i }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Open note Note B' }));
       const editorB = (await screen.findByRole('textbox', {
         name: /Note body/i,
       })) as HTMLTextAreaElement;
@@ -773,6 +777,7 @@ describe('IslandApp', () => {
     expect(mock.bridge.setFocusable).toHaveBeenLastCalledWith(true);
 
     fireEvent.click(screen.getByRole('tab', { name: /Notes/i }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Open note Initial' }));
     const titleInput = await screen.findByRole('textbox', { name: /Note title/i });
     fireEvent.focus(titleInput);
     fireEvent.change(titleInput, { target: { value: 'Renamed Note' } });
@@ -836,5 +841,54 @@ describe('IslandApp', () => {
     render(<IslandApp />);
 
     expect(screen.getByText(/Open the floating IslandBridge desktop window/i)).toBeInTheDocument();
+  });
+
+  it('renders Google Keep-style board with quick checklist creation and note colors', async () => {
+    const pinned: NoteDocument = {
+      id: 'note-pin',
+      title: 'Pinned Idea',
+      body: '- [ ] Ship v2\n- [x] Fix Opera',
+      excerpt: '- [ ] Ship v2\n- [x] Fix Opera',
+      pinned: true,
+      createdAt: '2026-12-26T10:00:00.000Z',
+      updatedAt: '2026-12-26T10:00:00.000Z',
+      fileName: 'pinned.md',
+      extraFrontmatter: {},
+    };
+    const other: NoteDocument = {
+      id: 'note-other',
+      title: 'Grocery List',
+      body: 'Milk and coffee',
+      excerpt: 'Milk and coffee',
+      pinned: false,
+      createdAt: '2026-12-26T10:00:00.000Z',
+      updatedAt: '2026-12-26T10:00:00.000Z',
+      fileName: 'grocery.md',
+      extraFrontmatter: {},
+    };
+    const mock = createMockBridge({ notes: [pinned, other] });
+    window.islandBridge = mock.bridge;
+
+    render(<IslandApp />);
+    fireEvent.click(await screen.findByTestId('compact-pill'));
+    fireEvent.click(await screen.findByRole('tab', { name: /Notes/i }));
+
+    expect(await screen.findByText('Pinned')).toBeInTheDocument();
+    expect(screen.getByText('Others')).toBeInTheDocument();
+    expect(screen.getByText('Ship v2')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Color for Grocery List/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Amber' }));
+
+    const groceryCard = screen.getByRole('button', { name: 'Open note Grocery List' }).closest('.ib-keep-card');
+    expect(groceryCard).toHaveAttribute('data-color', 'amber');
+
+    fireEvent.click(screen.getByRole('button', { name: /New checklist/i }));
+    await waitFor(() => {
+      expect(mock.bridge.createNote).toHaveBeenCalledWith({
+        title: 'Checklist',
+        body: '- [ ] ',
+      });
+    });
   });
 });

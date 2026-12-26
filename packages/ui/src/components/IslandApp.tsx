@@ -60,6 +60,8 @@ export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps 
   const [activeTab, setActiveTab] = useState<IslandTab>('drops');
   const shellRef = useRef<HTMLDivElement | null>(null);
   const idleTimerRef = useRef<number | null>(null);
+  const idlePollRef = useRef<number | null>(null);
+  const lastActivityRef = useRef<number>(Date.now());
 
   const incomingOffer = transfers.find((t) => t.status === 'WAITING_DEST') ?? null;
   const activeTransfer =
@@ -115,17 +117,37 @@ export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps 
       window.clearTimeout(idleTimerRef.current);
       idleTimerRef.current = null;
     }
+    if (idlePollRef.current !== null) {
+      window.clearInterval(idlePollRef.current);
+      idlePollRef.current = null;
+    }
   }, []);
 
   const resetIdleTimer = useCallback(() => {
-    clearIdleTimer();
+    lastActivityRef.current = Date.now();
+    if (idleTimerRef.current !== null) {
+      window.clearTimeout(idleTimerRef.current);
+      idleTimerRef.current = null;
+    }
     if (!expanded || incomingOffer || idleCollapseMs <= 0) {
+      if (idlePollRef.current !== null) {
+        window.clearInterval(idlePollRef.current);
+        idlePollRef.current = null;
+      }
       return;
     }
     idleTimerRef.current = window.setTimeout(() => {
-      idleTimerRef.current = null;
+      clearIdleTimer();
       setExpanded(false);
     }, idleCollapseMs);
+    if (idlePollRef.current === null) {
+      idlePollRef.current = window.setInterval(() => {
+        if (Date.now() - lastActivityRef.current >= idleCollapseMs) {
+          clearIdleTimer();
+          setExpanded(false);
+        }
+      }, 1000);
+    }
   }, [clearIdleTimer, expanded, incomingOffer, idleCollapseMs]);
 
   useEffect(() => {
