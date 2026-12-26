@@ -157,12 +157,80 @@ function isPathInsideDir(targetPath: string, rootDir: string): boolean {
   return cmpTarget.startsWith(prefix);
 }
 
-function resolveSafeChildPath(baseDir: string, relativePath: string): string {
+async function resolveNearestExistingRealpath(targetPath: string): Promise<string> {
+  let current = path.resolve(targetPath);
+  while (true) {
+    try {
+      return await fs.realpath(current);
+    } catch (error) {
+      if (!isErrorCode(error, 'ENOENT')) {
+        throw error;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) {
+        throw error;
+      }
+      current = parent;
+    }
+  }
+}
+
+async function resolveSafeChildPath(baseDir: string, relativePath: string): Promise<string> {
   const resolvedBase = path.resolve(baseDir);
   const resolvedTarget = path.resolve(resolvedBase, relativePath);
   if (!isPathInsideDir(resolvedTarget, resolvedBase)) {
     throw new TransferError(400, `Resolved path escapes target directory: ${relativePath}`);
   }
+
+  // Walk up to the nearest existing ancestor and verify its realpath stays strictly inside realpath(baseDir)
+  // so pre-existing symlinks or NTFS junctions cannot escape baseDir during write or finalize.
+  const missingSegments: string[] = [];
+  let current = resolvedTarget;
+  let ancestorReal: string | null = null;
+  while (true) {
+    try {
+      ancestorReal = await fs.realpath(current);
+      break;
+    } catch (error) {
+      if (!isErrorCode(error, 'ENOENT')) {
+        throw error;
+      }
+      const lstat = await fs.lstat(current).catch(() => null);
+      if (lstat?.isSymbolicLink()) {
+        throw new TransferError(
+          400,
+          `Resolved path traverses a dangling symlink: ${relativePath}`,
+        );
+      }
+      const parent = path.dirname(current);
+      if (parent === current) {
+        break;
+      }
+      missingSegments.push(path.basename(current));
+      current = parent;
+    }
+  }
+
+  let baseReal: string | null = null;
+  try {
+    baseReal = await fs.realpath(resolvedBase);
+  } catch (error) {
+    if (!isErrorCode(error, 'ENOENT')) {
+      throw error;
+    }
+    baseReal = await resolveNearestExistingRealpath(resolvedBase).catch(() => null);
+  }
+
+  if (ancestorReal !== null && baseReal !== null) {
+    const reconstructed =
+      missingSegments.length > 0
+        ? path.resolve(ancestorReal, ...missingSegments.reverse())
+        : ancestorReal;
+    if (!isPathInsideDir(reconstructed, baseReal)) {
+      throw new TransferError(400, `Resolved path escapes target directory: ${relativePath}`);
+    }
+  }
+
   return resolvedTarget;
 }
 
@@ -392,13 +460,22 @@ function getPartDir(destDir: string, transferId: string): string {
   return path.join(path.resolve(destDir), `${PART_DIR_PREFIX}${transferId}`);
 }
 
-function getPartFilePath(destDir: string, transferId: string, sanitizedRel: string): string {
+async function getPartFilePath(
+  destDir: string,
+  transferId: string,
+  sanitizedRel: string,
+): Promise<string> {
+  const partDirName = `${PART_DIR_PREFIX}${transferId}`;
   const partDir = getPartDir(destDir, transferId);
   const winRel = toWindowsRelativePath(sanitizedRel);
-  return resolveSafeChildPath(partDir, `${winRel}.part`);
+  const resolved = await resolveSafeChildPath(destDir, path.join(partDirName, `${winRel}.part`));
+  if (!isPathInsideDir(resolved, partDir)) {
+    throw new TransferError(400, `Resolved path escapes target directory: ${sanitizedRel}`);
+  }
+  return resolved;
 }
 
-function getFinalFilePath(destDir: string, sanitizedRel: string): string {
+async function getFinalFilePath(destDir: string, sanitizedRel: string): Promise<string> {
   const winRel = toWindowsRelativePath(sanitizedRel);
   return resolveSafeChildPath(destDir, winRel);
 }
@@ -496,6 +573,21 @@ export class TransferManager {
       }
     } catch (error) {
       if (!isErrorCode(error, 'ENOENT')) {
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const backupPath = `${this.manifestPath}.corrupt-${stamp}`;
+        try {
+          await fs.rename(this.manifestPath, backupPath);
+          console.warn(
+            `[TransferManager] Failed to load manifest "${this.manifestPath}"; backed up to "${backupPath}":`,
+            error,
+          );
+        } catch (backupError) {
+          console.warn(
+            `[TransferManager] Failed to load manifest "${this.manifestPath}" (and failed to back up to "${backupPath}"):`,
+            error,
+            backupError,
+          );
+        }
         loaded = [];
       }
     }
@@ -516,7 +608,7 @@ export class TransferManager {
             if (file.status === 'COMPLETED') {
               continue;
             }
-            const partPath = getPartFilePath(record.destDir, record.id, file.relativePath);
+            const partPath = await getPartFilePath(record.destDir, record.id, file.relativePath);
             const diskSize = (await statSizeOrZero(partPath)) ?? 0;
             if (file.bytesReceived !== diskSize) {
               file.bytesReceived = diskSize;
@@ -654,7 +746,7 @@ export class TransferManager {
           if (file.status === 'COMPLETED') {
             resumeOffsets[file.fileId] = file.sizeBytes;
           } else if (existing.destDir) {
-            const partPath = getPartFilePath(existing.destDir, existing.id, file.relativePath);
+            const partPath = await getPartFilePath(existing.destDir, existing.id, file.relativePath);
             resumeOffsets[file.fileId] = (await statSizeOrZero(partPath)) ?? 0;
           } else {
             resumeOffsets[file.fileId] = 0;
@@ -812,7 +904,7 @@ export class TransferManager {
         );
       }
 
-      const partFilePath = getPartFilePath(
+      const partFilePath = await getPartFilePath(
         currentRecord.destDir,
         currentRecord.id,
         currentFile.relativePath,
@@ -1104,7 +1196,7 @@ export class TransferManager {
     if (!record.destDir) {
       return { bytesReceived: 0, sizeBytes: file.sizeBytes };
     }
-    const partPath = getPartFilePath(record.destDir, record.id, file.relativePath);
+    const partPath = await getPartFilePath(record.destDir, record.id, file.relativePath);
     const diskSize = (await statSizeOrZero(partPath)) ?? 0;
     return { bytesReceived: diskSize, sizeBytes: file.sizeBytes };
   }
@@ -1230,7 +1322,7 @@ export class TransferManager {
           );
         }
 
-        const partPath = getPartFilePath(destDir, record.id, file.relativePath);
+        const partPath = await getPartFilePath(destDir, record.id, file.relativePath);
         const diskSize = await statSizeOrZero(partPath);
         if (this.getLiveStatus(record) !== 'VERIFYING') {
           throw new TransferError(
@@ -1314,10 +1406,11 @@ export class TransferManager {
             );
           }
 
-          const targetPath = getFinalFilePath(destDir, item.file.relativePath);
+          const targetPath = await getFinalFilePath(destDir, item.file.relativePath);
           await fs.mkdir(path.dirname(targetPath), { recursive: true });
 
           let finalPath: string;
+          let skippedExisting = false;
           if (record.conflictPolicy === 'replace') {
             if (item.hasPartFile) {
               await renameWithRetry(item.partPath, targetPath);
@@ -1335,7 +1428,9 @@ export class TransferManager {
             if (item.hasPartFile) {
               await unlinkWithRetry(item.partPath);
             }
-            void outcome;
+            if (outcome === 'exists') {
+              skippedExisting = true;
+            }
             finalPath = targetPath;
           } else {
             // keep_both: atomically claim targetPath or <stem> (n)<ext> without ever overwriting.
@@ -1359,11 +1454,16 @@ export class TransferManager {
             }
           }
 
-          item.file.finalPath = finalPath;
-          item.file.sha256 = item.digest;
-          item.file.bytesReceived = item.file.sizeBytes;
-          item.file.status = 'COMPLETED';
-          delete item.file.error;
+          // Persist each finalized file immediately so a crash mid-Phase B never leaves moved files stuck in VERIFYING.
+          await this.saveManifest(() => {
+            item.file.finalPath = finalPath;
+            if (!skippedExisting) {
+              item.file.sha256 = item.digest;
+            }
+            item.file.bytesReceived = item.file.sizeBytes;
+            item.file.status = 'COMPLETED';
+            delete item.file.error;
+          });
         }
 
         await removeEmptyDirTree(partDir);
@@ -1374,8 +1474,8 @@ export class TransferManager {
             `Transfer interrupted in state: ${this.getLiveStatus(record)}`,
           );
         }
-        if (error instanceof TransferError && error.statusCode === 507) {
-          return await this.failTransfer(record, undefined, error.message, 507);
+        if (error instanceof TransferError) {
+          return await this.failTransfer(record, undefined, error.message, error.statusCode);
         }
         if (isErrorCode(error, 'ENOSPC')) {
           return await this.failTransfer(record, undefined, 'Out of disk space', 507);
@@ -1450,7 +1550,12 @@ export class TransferManager {
     await this.waitForTransferWrites(record.id);
 
     if (record.destDir) {
-      await fs.rm(getPartDir(record.destDir, record.id), { recursive: true, force: true });
+      await fs.rm(getPartDir(record.destDir, record.id), {
+        recursive: true,
+        force: true,
+        maxRetries: 3,
+        retryDelay: 50,
+      });
     }
 
     await this.saveManifest(() => {
@@ -1503,7 +1608,7 @@ export class TransferManager {
         if (file.status === 'COMPLETED') {
           continue;
         }
-        const partPath = getPartFilePath(record.destDir, record.id, file.relativePath);
+        const partPath = await getPartFilePath(record.destDir, record.id, file.relativePath);
         diskSizes.set(file.fileId, (await statSizeOrZero(partPath)) ?? 0);
       }
     }
@@ -1571,7 +1676,7 @@ export class TransferManager {
         if (file.status === 'COMPLETED') {
           continue;
         }
-        const partPath = getPartFilePath(record.destDir, record.id, file.relativePath);
+        const partPath = await getPartFilePath(record.destDir, record.id, file.relativePath);
         diskSizes.set(file.fileId, (await statSizeOrZero(partPath)) ?? 0);
       }
     }

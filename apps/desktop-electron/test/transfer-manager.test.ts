@@ -878,4 +878,182 @@ describe('TransferManager', () => {
     });
     expect(existsOutcome).toBe('exists');
   });
+
+  it('rejects pre-existing junction/symlink inside destDir that escapes destDir during write or finalize', async () => {
+    const outsideDir = path.join(tmpDir, 'outside-escape');
+    await fs.mkdir(outsideDir, { recursive: true });
+
+    const mgr = createManager();
+    await mgr.init();
+
+    // Case 1: .islandbridge-part-<id> itself resolves outside destDir (real junction, or realpath spy if sandbox returns EPERM).
+    const partJunction = path.join(destDir, '.islandbridge-part-t-junc-part');
+    const subJunction = path.join(destDir, 'linked-sub');
+    let usedRealJunctions = false;
+    let realpathSpy: { mockRestore: () => void } | null = null;
+    try {
+      await fs.symlink(outsideDir, partJunction, 'junction');
+      await fs.symlink(outsideDir, subJunction, 'junction');
+      usedRealJunctions = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EPERM') {
+        throw error;
+      }
+      await fs.mkdir(partJunction, { recursive: true });
+      await fs.mkdir(subJunction, { recursive: true });
+      const realRealpath = fs.realpath.bind(fs);
+      const cmpPart = path.resolve(partJunction).toLowerCase();
+      const cmpSub = path.resolve(subJunction).toLowerCase();
+      realpathSpy = vi.spyOn(fs, 'realpath').mockImplementation(async (targetPath, opts) => {
+        const cmpTarget = path.resolve(String(targetPath)).toLowerCase();
+        if (cmpTarget === cmpPart || cmpTarget === cmpSub) {
+          return realRealpath(outsideDir, opts as Parameters<typeof fs.realpath>[1]);
+        }
+        return realRealpath(targetPath, opts as Parameters<typeof fs.realpath>[1]);
+      });
+    }
+
+    try {
+      const payload = Buffer.from('escape attempt');
+      await mgr.createOffer('dev-1', 'Tab A9', 'left', makeOffer('t-junc-part', [
+        { fileId: 'f1', relativePath: 'evil.txt', sizeBytes: payload.length },
+      ]));
+      await mgr.acceptTransfer('t-junc-part', destDir, 'keep_both');
+      await expect(
+        mgr.writeFileChunk('t-junc-part', 'f1', 0, payload.length, bufferToStream(payload)),
+      ).rejects.toMatchObject({ name: 'TransferError', statusCode: 400 });
+      await expect(fs.access(path.join(outsideDir, 'evil.txt.part'))).rejects.toThrow();
+
+      // Case 2: nested subdirectory inside destDir resolves outside destDir during finalize.
+      await mgr.createOffer('dev-1', 'Tab A9', 'left', makeOffer('t-junc-final', [
+        { fileId: 'f1', relativePath: 'linked-sub/final.txt', sizeBytes: payload.length },
+      ]));
+      await mgr.acceptTransfer('t-junc-final', destDir, 'keep_both');
+      await mgr.writeFileChunk('t-junc-final', 'f1', 0, payload.length, bufferToStream(payload));
+      await expect(
+        mgr.completeTransfer('t-junc-final', {
+          files: [{ fileId: 'f1', sha256: sha256Hex(payload) }],
+        }),
+      ).rejects.toMatchObject({ name: 'TransferError', statusCode: 400 });
+      await expect(fs.access(path.join(outsideDir, 'final.txt'))).rejects.toThrow();
+    } finally {
+      realpathSpy?.mockRestore();
+      if (usedRealJunctions) {
+        await fs.unlink(partJunction);
+        await fs.unlink(subJunction);
+      }
+    }
+  });
+
+  it('backs up corrupt transfers.json and logs a warning on init()', async () => {
+    const corruptRaw = '{not valid json!!!';
+    await fs.writeFile(manifestPath, corruptRaw, 'utf8');
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const mgr = createManager();
+    await mgr.init();
+
+    expect(mgr.listTransfers()).toHaveLength(0);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    const entries = await fs.readdir(tmpDir);
+    const backup = entries.find((f) => f.startsWith('transfers.json.corrupt-'));
+    expect(backup).toBeDefined();
+    expect(await fs.readFile(path.join(tmpDir, backup!), 'utf8')).toBe(corruptRaw);
+  });
+
+  it('does not overwrite sha256 when skip encounters an existing file, and persists COMPLETED per file in Phase B', async () => {
+    const mgr = createManager();
+    await mgr.init();
+
+    const original = Buffer.from('pre-existing-content');
+    await fs.writeFile(path.join(destDir, 'existing.txt'), original);
+
+    const incomingSkip = Buffer.from('different-incoming-content');
+    await mgr.createOffer('dev-1', 'Tab A9', 'left', makeOffer('t-skip-sha', [
+      { fileId: 'f1', relativePath: 'existing.txt', sizeBytes: incomingSkip.length },
+    ]));
+    await mgr.acceptTransfer('t-skip-sha', destDir, 'skip');
+    await mgr.writeFileChunk('t-skip-sha', 'f1', 0, incomingSkip.length, bufferToStream(incomingSkip));
+    const skipped = await mgr.completeTransfer('t-skip-sha', {
+      files: [{ fileId: 'f1', sha256: sha256Hex(incomingSkip) }],
+    });
+    expect(skipped.files[0]?.status).toBe('COMPLETED');
+    expect(skipped.files[0]?.sha256).toBeUndefined();
+    expect(await fs.readFile(path.join(destDir, 'existing.txt'))).toEqual(original);
+
+    // Multi-file Phase B: verify first file is persisted COMPLETED on disk before final transfer COMPLETED save.
+    const f1Data = Buffer.from('phase-b-one');
+    const f2Data = Buffer.from('phase-b-two');
+    await mgr.createOffer('dev-1', 'Tab A9', 'left', makeOffer('t-phase-b', [
+      { fileId: 'f1', relativePath: 'one.txt', sizeBytes: f1Data.length },
+      { fileId: 'f2', relativePath: 'two.txt', sizeBytes: f2Data.length },
+    ]));
+    await mgr.acceptTransfer('t-phase-b', destDir, 'keep_both');
+    await mgr.writeFileChunk('t-phase-b', 'f1', 0, f1Data.length, bufferToStream(f1Data));
+    await mgr.writeFileChunk('t-phase-b', 'f2', 0, f2Data.length, bufferToStream(f2Data));
+
+    const realAtomicWrite = atomicFile.atomicWriteFile;
+    const snapshots: Array<{ status: string; f1: string; f2: string }> = [];
+    const writeSpy = vi
+      .spyOn(atomicFile, 'atomicWriteFile')
+      .mockImplementation(async (filePath, content) => {
+        if (filePath === manifestPath && typeof content === 'string') {
+          const parsed = JSON.parse(content) as {
+            transfers: Array<{
+              id: string;
+              status: string;
+              files: Array<{ fileId: string; status: string }>;
+            }>;
+          };
+          const rec = parsed.transfers.find((t) => t.id === 't-phase-b');
+          if (rec && rec.status === 'VERIFYING') {
+            snapshots.push({
+              status: rec.status,
+              f1: rec.files.find((f) => f.fileId === 'f1')!.status,
+              f2: rec.files.find((f) => f.fileId === 'f2')!.status,
+            });
+          }
+        }
+        return realAtomicWrite(filePath, content);
+      });
+
+    await mgr.completeTransfer('t-phase-b', {
+      files: [
+        { fileId: 'f1', sha256: sha256Hex(f1Data) },
+        { fileId: 'f2', sha256: sha256Hex(f2Data) },
+      ],
+    });
+    writeSpy.mockRestore();
+
+    expect(snapshots).toContainEqual({
+      status: 'VERIFYING',
+      f1: 'COMPLETED',
+      f2: 'TRANSFERRING',
+    });
+    expect(snapshots).toContainEqual({
+      status: 'VERIFYING',
+      f1: 'COMPLETED',
+      f2: 'COMPLETED',
+    });
+  });
+
+  it('passes retry options to fs.rm in cancelTransfer', async () => {
+    const mgr = createManager();
+    await mgr.init();
+
+    const data = Buffer.from('cancel-me');
+    await mgr.createOffer('dev-1', 'Tab A9', 'left', makeOffer('t-rm-retry', [
+      { fileId: 'f1', relativePath: 'file.bin', sizeBytes: data.length },
+    ]));
+    await mgr.acceptTransfer('t-rm-retry', destDir, 'keep_both');
+    await mgr.writeFileChunk('t-rm-retry', 'f1', 0, data.length, bufferToStream(data));
+
+    const rmSpy = vi.spyOn(fs, 'rm');
+    await mgr.cancelTransfer('t-rm-retry');
+
+    expect(rmSpy).toHaveBeenCalledWith(
+      path.join(destDir, '.islandbridge-part-t-rm-retry'),
+      { recursive: true, force: true, maxRetries: 3, retryDelay: 50 },
+    );
+  });
 });

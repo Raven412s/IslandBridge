@@ -583,4 +583,121 @@ describe('IslandApp', () => {
 
     expect(mock.bridge.readAttachmentDataUrl).toHaveBeenCalledTimes(1);
   });
+
+  it('inserts pasted image into the original note latest body without clobbering typed text or bleeding into another selected note', async () => {
+    const noteA: NoteDocument = {
+      id: 'note-a',
+      title: 'Note A',
+      body: 'Alpha ',
+      excerpt: 'Alpha',
+      pinned: false,
+      createdAt: '2026-12-26T10:00:00.000Z',
+      updatedAt: '2026-12-26T10:01:00.000Z',
+      fileName: 'note-a.md',
+      extraFrontmatter: {},
+    };
+    const noteB: NoteDocument = {
+      id: 'note-b',
+      title: 'Note B',
+      body: 'Beta body',
+      excerpt: 'Beta body',
+      pinned: false,
+      createdAt: '2026-12-26T10:00:00.000Z',
+      updatedAt: '2026-12-26T10:00:00.000Z',
+      fileName: 'note-b.md',
+      extraFrontmatter: {},
+    };
+    const mock = createMockBridge({ notes: [noteA, noteB] });
+
+    const pendingResolvers: Array<(res: { relPath: string }) => void> = [];
+    vi.mocked(mock.bridge.saveAttachment).mockImplementation(
+      () =>
+        new Promise<{ relPath: string }>((resolve) => {
+          pendingResolvers.push(resolve);
+        }),
+    );
+
+    const OriginalFileReader = globalThis.FileReader;
+    class MockFileReader {
+      result: string | ArrayBuffer | null = null;
+      onload: (() => void) | null = null;
+      readAsDataURL(): void {
+        this.result = 'data:image/png;base64,QUJD';
+        this.onload?.();
+      }
+    }
+    globalThis.FileReader = MockFileReader as unknown as typeof FileReader;
+
+    try {
+      window.islandBridge = mock.bridge;
+      render(<IslandApp />);
+
+      fireEvent.click(await screen.findByTestId('compact-pill'));
+      fireEvent.click(await screen.findByRole('tab', { name: /Notes/i }));
+
+      const editorA = (await screen.findByRole('textbox', {
+        name: /Note body/i,
+      })) as HTMLTextAreaElement;
+      await waitFor(() => expect(editorA.value).toBe('Alpha '));
+
+      // Paste image into Note A at offset 6.
+      editorA.setSelectionRange(6, 6);
+      const imageFile = new File([new Uint8Array([1, 2, 3])], 'shot.png', { type: 'image/png' });
+      fireEvent.paste(editorA, {
+        clipboardData: {
+          items: [{ type: 'image/png', getAsFile: () => imageFile }],
+        },
+      });
+      await waitFor(() => expect(mock.bridge.saveAttachment).toHaveBeenCalledTimes(1));
+      expect(mock.bridge.saveAttachment).toHaveBeenCalledWith('note-a', 'image/png', 'QUJD');
+
+      // Subcase 1: user keeps typing in Note A before saveAttachment resolves.
+      fireEvent.change(editorA, { target: { value: 'Alpha typed' } });
+      pendingResolvers[0]!({ relPath: 'attachments/a1.png' });
+
+      await waitFor(() => {
+        expect(mock.bridge.updateNote).toHaveBeenCalledWith('note-a', {
+          body: 'Alpha \n![](attachments/a1.png)\ntyped',
+        });
+      });
+
+      // Subcase 2: paste another image in Note A, switch to Note B and edit Note B before resolution.
+      fireEvent.paste(editorA, {
+        clipboardData: {
+          items: [{ type: 'image/png', getAsFile: () => imageFile }],
+        },
+      });
+      await waitFor(() => expect(mock.bridge.saveAttachment).toHaveBeenCalledTimes(2));
+
+      fireEvent.click(screen.getByRole('button', { name: /Note B/i }));
+      const editorB = (await screen.findByRole('textbox', {
+        name: /Note body/i,
+      })) as HTMLTextAreaElement;
+      await waitFor(() => expect(editorB.value).toBe('Beta body'));
+      fireEvent.change(editorB, { target: { value: 'Beta edited' } });
+
+      // Resolve second paste for Note A while Note B is active.
+      pendingResolvers[1]!({ relPath: 'attachments/a2.png' });
+
+      await waitFor(() => {
+        expect(mock.bridge.updateNote).toHaveBeenCalledWith(
+          'note-a',
+          expect.objectContaining({ body: expect.stringContaining('attachments/a2.png') }),
+        );
+      });
+      expect(editorB.value).toBe('Beta edited');
+      await waitFor(
+        () => {
+          expect(mock.bridge.updateNote).toHaveBeenCalledWith('note-b', {
+            body: 'Beta edited',
+          });
+        },
+        { timeout: 1000 },
+      );
+      expect(mock.notes.find((n) => n.id === 'note-b')?.body).toBe('Beta edited');
+      expect(mock.notes.find((n) => n.id === 'note-a')?.body).toContain('attachments/a2.png');
+    } finally {
+      globalThis.FileReader = OriginalFileReader;
+    }
+  });
 });

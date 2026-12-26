@@ -37,7 +37,29 @@ if (!gotSingleInstanceLock) {
   let lanServer: LanServer | null = null;
   let notesStore: NotesStore | null = null;
   let unregisterIpc: (() => void) | null = null;
+  let isQuitting = false;
   let isCleaningUp = false;
+
+  const stopAllServices = async (): Promise<void> => {
+    unregisterIpc?.();
+    unregisterIpc = null;
+    mediaBridge?.stop();
+    mediaBridge = null;
+    discoveryService?.stop();
+    discoveryService = null;
+    notesStore?.dispose();
+    notesStore = null;
+    trayManager?.destroy();
+    trayManager = null;
+    windowManager?.dispose();
+    windowManager = null;
+
+    const server = lanServer;
+    lanServer = null;
+    if (server) {
+      await server.stop().catch(() => {});
+    }
+  };
 
   const sendToRenderer = (channel: string, payload: unknown): void => {
     const win = windowManager?.getWindow();
@@ -61,33 +83,22 @@ if (!gotSingleInstanceLock) {
   });
 
   app.on('before-quit', (event) => {
+    isQuitting = true;
     if (isCleaningUp) {
       return;
     }
     isCleaningUp = true;
     event.preventDefault();
 
-    unregisterIpc?.();
-    unregisterIpc = null;
-    mediaBridge?.stop();
-    discoveryService?.stop();
-    notesStore?.dispose();
-    trayManager?.destroy();
-    windowManager?.dispose();
-
-    const server = lanServer;
-    lanServer = null;
-    const finish = (): void => {
+    void stopAllServices().finally(() => {
       app.quit();
-    };
-    if (server) {
-      void server.stop().finally(finish);
-    } else {
-      finish();
-    }
+    });
   });
 
   void app.whenReady().then(async () => {
+    if (isQuitting) {
+      return;
+    }
     if (process.platform === 'win32') {
       app.setAppUserModelId('com.islandbridge.desktop');
     }
@@ -99,8 +110,16 @@ if (!gotSingleInstanceLock) {
 
     const configStore = new ConfigStore(paths.configPath);
     await configStore.load();
+    if (isQuitting) {
+      await stopAllServices();
+      return;
+    }
 
     const tlsIdentity = await ensureTlsIdentity(paths.tlsDir);
+    if (isQuitting) {
+      await stopAllServices();
+      return;
+    }
 
     const storeNotes = new NotesStore(
       paths.notesInternalDir,
@@ -110,8 +129,13 @@ if (!gotSingleInstanceLock) {
         sendToRenderer(IPC_CHANNELS.notesEvent, event);
       },
     );
-    await storeNotes.init();
     notesStore = storeNotes;
+    await storeNotes.init();
+    if (isQuitting) {
+      storeNotes.dispose();
+      await stopAllServices();
+      return;
+    }
 
     const transferOwners = new Map<string, string>();
     const transferManager = new TransferManager(
@@ -135,6 +159,10 @@ if (!gotSingleInstanceLock) {
       },
     );
     await transferManager.init();
+    if (isQuitting) {
+      await stopAllServices();
+      return;
+    }
     for (const transfer of transferManager.listTransfers()) {
       transferOwners.set(transfer.id, transfer.deviceId);
     }
@@ -155,6 +183,11 @@ if (!gotSingleInstanceLock) {
 
     try {
       const started = await server.start(configStore.getConfig().port);
+      if (isQuitting) {
+        await server.stop().catch(() => {});
+        await stopAllServices();
+        return;
+      }
       discovery.start({
         port: started.port,
         laptopName,
@@ -162,6 +195,10 @@ if (!gotSingleInstanceLock) {
       });
     } catch (error) {
       console.error('Failed to start IslandBridge LAN server:', error);
+    }
+    if (isQuitting) {
+      await stopAllServices();
+      return;
     }
 
     const media = new MediaBridge({
@@ -202,6 +239,11 @@ if (!gotSingleInstanceLock) {
     });
 
     await wm.create();
+    if (isQuitting) {
+      wm.dispose();
+      await stopAllServices();
+      return;
+    }
 
     const tray = new TrayManager({
       iconPath,
@@ -219,9 +261,14 @@ if (!gotSingleInstanceLock) {
         void shell.openPath(dir);
       },
       onRotatePairingPin: () => {
-        void configStore.rotatePairingPin().then((pairingPin) => {
-          emitDeviceEvent({ type: 'pin-rotated', pairingPin });
-        });
+        void configStore
+          .rotatePairingPin()
+          .then((pairingPin) => {
+            emitDeviceEvent({ type: 'pin-rotated', pairingPin });
+          })
+          .catch((err) => {
+            console.error('[IslandBridge] Failed to rotate pairing PIN:', err);
+          });
       },
       onQuit: () => {
         app.quit();

@@ -6,12 +6,20 @@ import { IconCheck, IconCopy, IconPin, IconTrash } from './Icons';
 export interface MarkdownNoteEditorProps {
   note: NoteDocument;
   saving?: boolean;
-  onChangeTitle: (title: string) => void;
-  onChangeBody: (body: string, immediate?: boolean) => void;
+  onChangeTitle: (noteId: string, title: string) => void;
+  onChangeBody: (
+    noteId: string,
+    bodyOrUpdater: string | ((prev: string) => string),
+    immediate?: boolean,
+  ) => void;
   onTogglePin: () => void;
   onDelete: () => void;
   onFocusChange: (focused: boolean) => void;
-  onSaveAttachment: (mimeType: string, bytesBase64: string) => Promise<string | null>;
+  onSaveAttachment: (
+    noteId: string,
+    mimeType: string,
+    bytesBase64: string,
+  ) => Promise<string | null>;
   readAttachmentDataUrl: (relPath: string) => Promise<string | null>;
 }
 
@@ -281,6 +289,7 @@ export function MarkdownNoteEditor({
     if (!file) return;
 
     e.preventDefault();
+    const targetNoteId = note.id;
     const selStart = e.currentTarget.selectionStart ?? note.body.length;
     const selEnd = e.currentTarget.selectionEnd ?? note.body.length;
     const reader = new FileReader();
@@ -289,11 +298,18 @@ export function MarkdownNoteEditor({
       const commaIdx = result.indexOf(',');
       const base64 = commaIdx >= 0 ? result.slice(commaIdx + 1) : result;
       if (!base64) return;
-      void onSaveAttachment(file.type || 'image/png', base64).then((relPath) => {
+      void onSaveAttachment(targetNoteId, file.type || 'image/png', base64).then((relPath) => {
         if (!relPath) return;
         const snippet = `\n![](${relPath})\n`;
-        const next = `${note.body.slice(0, selStart)}${snippet}${note.body.slice(selEnd)}`;
-        onChangeBody(next, true);
+        onChangeBody(
+          targetNoteId,
+          (prev) => {
+            const safeStart = Math.max(0, Math.min(selStart, prev.length));
+            const safeEnd = Math.max(safeStart, Math.min(selEnd, prev.length));
+            return `${prev.slice(0, safeStart)}${snippet}${prev.slice(safeEnd)}`;
+          },
+          true,
+        );
       });
     };
     reader.readAsDataURL(file);
@@ -317,7 +333,7 @@ export function MarkdownNoteEditor({
           aria-label="Note title"
           value={note.title}
           placeholder="Note title…"
-          onChange={(e) => onChangeTitle(e.target.value)}
+          onChange={(e) => onChangeTitle(note.id, e.target.value)}
         />
         <button
           type="button"
@@ -362,7 +378,7 @@ export function MarkdownNoteEditor({
           aria-label="Note body"
           value={note.body}
           placeholder="Write Markdown, - [ ] checklists, ```code```, or paste screenshots…"
-          onChange={(e) => onChangeBody(e.target.value, false)}
+          onChange={(e) => onChangeBody(note.id, e.target.value, false)}
           onPaste={handlePaste}
         />
       )}
@@ -372,7 +388,12 @@ export function MarkdownNoteEditor({
           {note.body.trim() ? (
             renderMarkdownBlocks(
               note.body,
-              (lineIdx) => onChangeBody(toggleChecklistLine(note.body, lineIdx), true),
+              (lineIdx) =>
+                onChangeBody(
+                  note.id,
+                  (prev) => toggleChecklistLine(prev, lineIdx),
+                  true,
+                ),
               readAttachmentDataUrl,
             )
           ) : (

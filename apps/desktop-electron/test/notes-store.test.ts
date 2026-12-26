@@ -712,4 +712,173 @@ describe('NotesStore', () => {
     expect(intAtt.equals(SAMPLE_PNG_BYTES)).toBe(true);
     expect(extBAtt.equals(SAMPLE_PNG_BYTES)).toBe(true);
   });
+
+  it('rejects choosing internalDir, a child inside internalDir, a parent containing internalDir, or a junction to internalDir', async () => {
+    const store = createStore({ getExternal: () => null });
+    await store.init();
+
+    // Same path (also test different casing on Windows)
+    await expect(store.chooseExternalFolder(internalDir)).rejects.toThrow(/internal/i);
+    if (process.platform === 'win32') {
+      await expect(store.chooseExternalFolder(internalDir.toUpperCase())).rejects.toThrow(
+        /internal/i,
+      );
+    }
+
+    // Subdirectory inside internalDir (must reject before mkdir)
+    const nestedChild = path.join(internalDir, 'nested-external-attempt');
+    await expect(store.chooseExternalFolder(nestedChild)).rejects.toThrow(/internal/i);
+    await expect(fs.access(nestedChild)).rejects.toThrow();
+
+    // Parent directory containing internalDir
+    await expect(store.chooseExternalFolder(tmpDir)).rejects.toThrow(/internal/i);
+
+    // Junction/symlink alias pointing to internalDir (fall back to realpath spy if sandbox forbids junction creation)
+    const junctionPath = path.join(tmpDir, 'junction-to-internal');
+    let usedRealJunction = false;
+    let realpathSpy: { mockRestore: () => void } | null = null;
+    try {
+      await fs.symlink(internalDir, junctionPath, 'junction');
+      usedRealJunction = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EPERM') {
+        throw error;
+      }
+      await fs.mkdir(junctionPath, { recursive: true });
+      const realRealpath = fs.realpath.bind(fs);
+      realpathSpy = vi.spyOn(fs, 'realpath').mockImplementation(async (targetPath, opts) => {
+        if (path.resolve(String(targetPath)).toLowerCase() === path.resolve(junctionPath).toLowerCase()) {
+          return realRealpath(internalDir, opts as Parameters<typeof fs.realpath>[1]);
+        }
+        return realRealpath(targetPath, opts as Parameters<typeof fs.realpath>[1]);
+      });
+    }
+    try {
+      await expect(store.chooseExternalFolder(junctionPath)).rejects.toThrow(/internal/i);
+    } finally {
+      realpathSpy?.mockRestore();
+      if (usedRealJunction) {
+        await fs.unlink(junctionPath);
+      }
+    }
+  });
+
+  it('keeps purgePendingExternal on offline emptyTrash, purges unchanged external copies on reconnect, and preserves externally edited ones', async () => {
+    let currentExt: string | null = externalDir;
+    const offlineExt = path.join(tmpDir, 'offline-purge');
+    const store = createStore({
+      getExternal: () => currentExt,
+      setExternal: async (dir) => {
+        currentExt = dir;
+      },
+    });
+    await store.init();
+
+    const unchangedActive = await store.createNote({
+      title: 'Purge Active Unchanged',
+      body: 'delete me while offline',
+    });
+    const unchangedTrash = await store.createNote({
+      title: 'Purge Trashed Unchanged',
+      body: 'already trashed externally',
+    });
+    const editedAfterDelete = await store.createNote({
+      title: 'Edited Externally After Delete',
+      body: 'original before offline delete',
+    });
+
+    // Move one note to trash while online so its copy sits in external .islandbridge-trash.
+    await store.deleteNote(unchangedTrash.id);
+
+    // Go offline, delete the other two, and empty trash.
+    currentExt = offlineExt;
+    await store.deleteNote(unchangedActive.id);
+    await store.deleteNote(editedAfterDelete.id);
+    await store.emptyTrash();
+    expect(store.getConfig().trashCount).toBe(0);
+
+    // Edit one external note after offline delete + emptyTrash.
+    const editedExtPath = path.join(externalDir, editedAfterDelete.fileName);
+    const parsedEdited = parseNoteFile(await fs.readFile(editedExtPath, 'utf8'));
+    await fs.writeFile(
+      editedExtPath,
+      serializeNoteFile(
+        { ...parsedEdited.meta, updatedAt: '2026-12-27T06:00:00.000Z' },
+        'External edit must survive!',
+        parsedEdited.extraFrontmatter,
+      ),
+      'utf8',
+    );
+
+    // Reconnect and reconcile.
+    currentExt = externalDir;
+    await store.reconcileExternal();
+
+    // Unchanged deleted copies must be purged and NOT resurrected.
+    expect(await store.getNote(unchangedActive.id)).toBeNull();
+    expect(await store.getNote(unchangedTrash.id)).toBeNull();
+    expect(await fs.readdir(externalDir)).not.toContain(unchangedActive.fileName);
+    expect(await fs.readdir(path.join(externalDir, '.islandbridge-trash'))).not.toContain(
+      unchangedTrash.fileName,
+    );
+
+    // Externally edited copy must be preserved/restored safely.
+    const restored = await store.getNote(editedAfterDelete.id);
+    expect(restored?.body).toBe('External edit must survive!');
+  });
+
+  it('re-mirrors modified conflict copy instead of deleting it when the peer copy is removed', async () => {
+    let currentExt: string | null = externalDir;
+    const offlineExt = path.join(tmpDir, 'offline-conflict-mod');
+    const store = createStore({
+      getExternal: () => currentExt,
+      setExternal: async (dir) => {
+        currentExt = dir;
+      },
+    });
+    await store.init();
+
+    const note = await store.createNote({ title: 'Conflict Keep Modified', body: 'base' });
+
+    // Case 1: delete internal conflict copy, edit external conflict copy -> must keep & re-mirror to internal.
+    currentExt = offlineExt;
+    await store.updateNote(note.id, { body: 'internal 1' });
+    const extPath = path.join(externalDir, note.fileName);
+    const parsed1 = parseNoteFile(await fs.readFile(extPath, 'utf8'));
+    await fs.writeFile(
+      extPath,
+      serializeNoteFile(
+        { ...parsed1.meta, updatedAt: '2026-12-27T07:00:00.000Z' },
+        'external 1',
+        parsed1.extraFrontmatter,
+      ),
+      'utf8',
+    );
+    currentExt = externalDir;
+    const recon1 = await store.reconcileExternal();
+    const conflict1 = recon1.conflicts[0]!;
+
+    await fs.unlink(path.join(internalDir, conflict1));
+    await fs.writeFile(path.join(externalDir, conflict1), 'external edited conflict 1', 'utf8');
+    await store.reconcileExternal();
+
+    expect(await fs.readFile(path.join(externalDir, conflict1), 'utf8')).toBe(
+      'external edited conflict 1',
+    );
+    expect(await fs.readFile(path.join(internalDir, conflict1), 'utf8')).toBe(
+      'external edited conflict 1',
+    );
+
+    // Case 2: delete external conflict copy, edit internal conflict copy -> must keep & re-mirror to external.
+    await fs.unlink(path.join(externalDir, conflict1));
+    await fs.writeFile(path.join(internalDir, conflict1), 'internal edited conflict 1', 'utf8');
+    await store.reconcileExternal();
+
+    expect(await fs.readFile(path.join(internalDir, conflict1), 'utf8')).toBe(
+      'internal edited conflict 1',
+    );
+    expect(await fs.readFile(path.join(externalDir, conflict1), 'utf8')).toBe(
+      'internal edited conflict 1',
+    );
+  });
 });

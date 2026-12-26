@@ -57,6 +57,7 @@ interface SyncNoteRecord {
   externalFileName?: string;
   lastSyncedHash?: string;
   trashed?: boolean;
+  purgePendingExternal?: boolean;
 }
 
 interface SyncStateFile {
@@ -167,12 +168,17 @@ function makeExcerpt(body: string): string {
   return `${collapsed.slice(0, 137).trimEnd()}...`;
 }
 
+function isErrnoCode(error: unknown, code: string): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { code?: unknown }).code === code
+  );
+}
+
 function isRetryableRenameError(error: unknown): boolean {
-  if (typeof error !== 'object' || error === null || !('code' in error)) {
-    return false;
-  }
-  const code = (error as { code?: unknown }).code;
-  return code === 'EPERM' || code === 'EBUSY';
+  return isErrnoCode(error, 'EPERM') || isErrnoCode(error, 'EBUSY');
 }
 
 function delay(ms: number): Promise<void> {
@@ -211,6 +217,44 @@ function isPathInsideDir(targetPath: string, rootDir: string): boolean {
   return normalizedTarget.startsWith(
     normalizedRoot.endsWith(path.sep) ? normalizedRoot : `${normalizedRoot}${path.sep}`,
   );
+}
+
+function isSameOrInsideDir(candidatePath: string, rootDir: string): boolean {
+  const cmpRoot =
+    process.platform === 'win32'
+      ? path.resolve(rootDir).toLowerCase()
+      : path.resolve(rootDir);
+  const cmpCandidate =
+    process.platform === 'win32'
+      ? path.resolve(candidatePath).toLowerCase()
+      : path.resolve(candidatePath);
+  const rel = path.relative(cmpRoot, cmpCandidate);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+async function resolveRealpathOrNearestAncestor(targetPath: string): Promise<string> {
+  const resolved = path.resolve(targetPath);
+  const missingSegments: string[] = [];
+  let current = resolved;
+
+  while (true) {
+    try {
+      const real = await fs.realpath(current);
+      return missingSegments.length > 0
+        ? path.resolve(real, ...missingSegments.reverse())
+        : real;
+    } catch (error) {
+      if (!isErrnoCode(error, 'ENOENT')) {
+        throw error;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return resolved;
+      }
+      missingSegments.push(path.basename(current));
+      current = parent;
+    }
+  }
 }
 
 function buildNoteDocument(
@@ -675,17 +719,35 @@ export class NotesStore {
 
       const extDir = this.getExternalDir();
       const extReady = await this.updateExternalAvailability(extDir);
+      let externalCleared = false;
+      let activeExtIds: Set<string> | null = null;
       if (extReady && extDir) {
         try {
-          await this.clearDirectoryFiles(path.join(extDir, TRASH_DIR));
+          externalCleared = await this.clearDirectoryFiles(path.join(extDir, TRASH_DIR));
+          const activeScan = await this.scanNoteDirectory(
+            path.resolve(extDir),
+            this.getPreferredExternalFileNames(),
+          );
+          activeExtIds = new Set(activeScan.notes.keys());
         } catch {
+          externalCleared = false;
           this.setExternalAvailable(false, extDir);
         }
       }
 
       for (const [id, rec] of Object.entries(this.syncState.notes)) {
-        if (rec.trashed) {
+        if (!rec.trashed) {
+          continue;
+        }
+        const canDropRecord =
+          !extDir || (externalCleared && !(activeExtIds?.has(id) ?? false));
+        if (canDropRecord) {
           delete this.syncState.notes[id];
+        } else {
+          this.syncState.notes[id] = {
+            ...rec,
+            purgePendingExternal: true,
+          };
         }
       }
 
@@ -789,6 +851,26 @@ export class NotesStore {
         throw new Error('External notes folder path must not be empty');
       }
       const resolved = path.resolve(trimmed);
+      if (
+        isSameOrInsideDir(resolved, this.internalDir) ||
+        isSameOrInsideDir(this.internalDir, resolved)
+      ) {
+        throw new Error(
+          'External notes folder must not be the same as, inside, or contain the internal notes folder',
+        );
+      }
+      const [realExternal, realInternal] = await Promise.all([
+        resolveRealpathOrNearestAncestor(resolved),
+        resolveRealpathOrNearestAncestor(this.internalDir),
+      ]);
+      if (
+        isSameOrInsideDir(realExternal, realInternal) ||
+        isSameOrInsideDir(realInternal, realExternal)
+      ) {
+        throw new Error(
+          'External notes folder must not be the same as, inside, or contain the internal notes folder',
+        );
+      }
       await fs.mkdir(resolved, { recursive: true });
       const prevExternal = this.syncState.lastExternalDir;
       await this.setExternalDir(resolved);
@@ -885,6 +967,7 @@ export class NotesStore {
     for (const rec of Object.values(this.syncState.notes)) {
       delete rec.lastSyncedHash;
       delete rec.externalFileName;
+      delete rec.purgePendingExternal;
     }
     this.syncState.knownConflictFiles = {};
   }
@@ -1040,18 +1123,24 @@ export class NotesStore {
     }
   }
 
-  private async clearDirectoryFiles(dirPath: string): Promise<void> {
+  private async clearDirectoryFiles(dirPath: string): Promise<boolean> {
     let entries: fsSync.Dirent[];
     try {
       entries = await fs.readdir(dirPath, { withFileTypes: true });
-    } catch {
-      return;
+    } catch (error) {
+      return isErrnoCode(error, 'ENOENT');
     }
+    let allRemoved = true;
     for (const entry of entries) {
       if (entry.isFile()) {
-        await this.unlinkTrackedFile(path.join(dirPath, entry.name)).catch(() => {});
+        try {
+          await this.unlinkTrackedFile(path.join(dirPath, entry.name));
+        } catch {
+          allRemoved = false;
+        }
       }
     }
+    return allRemoved;
   }
 
   private async scanNoteDirectory(
@@ -1211,9 +1300,13 @@ export class NotesStore {
     const usedIntNames = new Set(intScan.allNames);
     const usedExtNames = new Set(extScan.allNames);
     const createdConflictKeys = new Set<string>();
+    const pendingPurgeIds = Object.entries(this.syncState.notes)
+      .filter(([, rec]) => rec.purgePendingExternal)
+      .map(([id]) => id);
     const allIds = new Set<string>([
       ...intScan.notes.keys(),
       ...extScan.notes.keys(),
+      ...pendingPurgeIds,
     ]);
 
     for (const id of allIds) {
@@ -1292,7 +1385,26 @@ export class NotesStore {
         }
       } else if (!intNote && extNote) {
         const trashedInt = intTrashScan.notes.get(id);
-        if (
+        const trashedExt = extTrashScan.notes.get(id);
+        if (syncRec?.purgePendingExternal) {
+          if (
+            syncRec.lastSyncedHash !== undefined &&
+            extNote.hash === syncRec.lastSyncedHash
+          ) {
+            // Note was permanently deleted offline and external copy is unchanged: purge instead of resurrecting.
+            try {
+              await this.unlinkTrackedFile(path.join(extDir, extNote.fileName));
+              if (trashedExt && trashedExt.hash === syncRec.lastSyncedHash) {
+                await this.unlinkTrackedFile(path.join(extDir, TRASH_DIR, trashedExt.fileName));
+              }
+              delete this.syncState.notes[id];
+            } catch {
+              // Keep pending purge record so next reconcile retries cleanly.
+            }
+            continue;
+          }
+          // External copy was edited after offline delete/empty-trash; fall through to import safely.
+        } else if (
           syncRec?.trashed &&
           syncRec.lastSyncedHash !== undefined &&
           trashedInt &&
@@ -1328,6 +1440,27 @@ export class NotesStore {
           intScan.conflictBases,
         );
         this.emit({ type: 'updated', note: toSummary(doc) });
+      } else if (!intNote && !extNote && syncRec?.purgePendingExternal) {
+        const trashedExt = extTrashScan.notes.get(id);
+        if (trashedExt) {
+          if (
+            syncRec.lastSyncedHash !== undefined &&
+            trashedExt.hash === syncRec.lastSyncedHash
+          ) {
+            try {
+              await this.unlinkTrackedFile(path.join(extDir, TRASH_DIR, trashedExt.fileName));
+              delete this.syncState.notes[id];
+            } catch {
+              // Keep pending purge record so next reconcile retries cleanly.
+            }
+          } else {
+            // External trash copy was modified; keep it in external trash and drop the sync record.
+            delete this.syncState.notes[id];
+          }
+        } else {
+          delete this.syncState.notes[id];
+        }
+        continue;
       } else if (intNote && !extNote) {
         const trashedExt = extTrashScan.notes.get(id);
         if (
@@ -1422,12 +1555,20 @@ export class NotesStore {
         }
       } else if (!intName && extName) {
         if (wasSynced) {
-          // Previously synced conflict file was deleted internally; propagate deletion instead of resurrecting.
+          // Previously synced conflict file was deleted internally; propagate deletion only if unchanged.
           try {
-            await this.unlinkTrackedFile(path.join(extDir, extName));
-            delete this.syncState.knownConflictFiles[key];
+            const raw = await fs.readFile(path.join(extDir, extName));
+            const currentHash = sha256Hex(raw);
+            if (currentHash === this.syncState.knownConflictFiles[key]) {
+              await this.unlinkTrackedFile(path.join(extDir, extName));
+              delete this.syncState.knownConflictFiles[key];
+            } else {
+              // Surviving external conflict copy was modified since last sync; re-mirror instead of deleting.
+              await this.writeTrackedFile(path.join(this.internalDir, extName), raw);
+              this.syncState.knownConflictFiles[key] = currentHash;
+            }
           } catch {
-            // Keep entry so deletion retries if external is temporarily busy.
+            // Keep entry so deletion/sync retries if external is temporarily busy.
           }
         } else {
           try {
@@ -1440,12 +1581,22 @@ export class NotesStore {
         }
       } else if (intName && !extName) {
         if (wasSynced) {
-          // Previously synced conflict file was deleted externally; propagate deletion instead of resurrecting.
+          // Previously synced conflict file was deleted externally; propagate deletion only if unchanged.
           try {
-            await this.unlinkTrackedFile(path.join(this.internalDir, intName));
-            delete this.syncState.knownConflictFiles[key];
+            const raw = await fs.readFile(path.join(this.internalDir, intName));
+            const currentHash = sha256Hex(raw);
+            if (currentHash === this.syncState.knownConflictFiles[key]) {
+              await this.unlinkTrackedFile(path.join(this.internalDir, intName));
+              delete this.syncState.knownConflictFiles[key];
+            } else {
+              // Surviving internal conflict copy was modified since last sync; re-mirror instead of deleting.
+              const synced = await this.tryWriteExternalFile(intName, raw);
+              if (synced) {
+                this.syncState.knownConflictFiles[key] = currentHash;
+              }
+            }
           } catch {
-            // Keep entry so deletion retries on next reconcile.
+            // Keep entry so deletion/sync retries on next reconcile.
           }
         } else {
           try {

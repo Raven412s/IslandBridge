@@ -408,12 +408,19 @@ describe('End-to-end transfer flow and Notes uninstall recovery', () => {
         const sentBeforeDrop = 1.5 * 1024 * 1024;
         const partialPayload = fileBBuf.subarray(firstChunkEnd, firstChunkEnd + sentBeforeDrop);
 
-        await new Promise<void>((resolve) => {
+        await new Promise<void>((resolve, reject) => {
           let settled = false;
           const finish = (): void => {
             if (!settled) {
               settled = true;
               resolve();
+            }
+          };
+          const fail = (err: unknown): void => {
+            if (!settled) {
+              settled = true;
+              req.destroy();
+              reject(err instanceof Error ? err : new Error(String(err)));
             }
           };
 
@@ -458,7 +465,7 @@ describe('End-to-end transfer flow and Notes uninstall recovery', () => {
               }
               req.destroy(new Error('Simulated network disconnect'));
             };
-            void waitForFlush();
+            waitForFlush().catch(fail);
           };
           writeNext();
         });

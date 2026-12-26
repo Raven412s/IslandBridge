@@ -46,30 +46,39 @@ export function NotesTab({
   const [saving, setSaving] = useState(false);
   const [undoNote, setUndoNote] = useState<{ id: string; title: string } | null>(null);
 
-  const pendingPatchRef = useRef<{
-    id: string;
-    patch: { title?: string; body?: string; pinned?: boolean };
-  } | null>(null);
+  const pendingPatchesRef = useRef<
+    Map<string, { title?: string; body?: string; pinned?: boolean }>
+  >(new Map());
+  const latestBodiesRef = useRef<Map<string, string>>(new Map());
+  const activeDocRef = useRef<NoteDocument | null>(null);
   const saveTimerRef = useRef<number | null>(null);
+
+  const flushNotePatch = useCallback(
+    async (id: string): Promise<void> => {
+      const patch = pendingPatchesRef.current.get(id);
+      if (!patch || !bridge) return;
+      pendingPatchesRef.current.delete(id);
+      setSaving(true);
+      try {
+        const updated = await bridge.updateNote(id, patch);
+        onNotesChange((prev) =>
+          sortSummaries([docToSummary(updated), ...prev.filter((n) => n.id !== updated.id)]),
+        );
+      } finally {
+        setSaving(false);
+      }
+    },
+    [bridge, onNotesChange],
+  );
 
   const flushPendingSave = useCallback(async (): Promise<void> => {
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
-    const pending = pendingPatchRef.current;
-    pendingPatchRef.current = null;
-    if (!pending || !bridge) return;
-    setSaving(true);
-    try {
-      const updated = await bridge.updateNote(pending.id, pending.patch);
-      onNotesChange((prev) =>
-        sortSummaries([docToSummary(updated), ...prev.filter((n) => n.id !== updated.id)]),
-      );
-    } finally {
-      setSaving(false);
-    }
-  }, [bridge, onNotesChange]);
+    const ids = Array.from(pendingPatchesRef.current.keys());
+    await Promise.all(ids.map((id) => flushNotePatch(id)));
+  }, [flushNotePatch]);
 
   const flushRef = useRef<() => Promise<void>>(flushPendingSave);
   flushRef.current = flushPendingSave;
@@ -98,13 +107,20 @@ export function NotesTab({
 
   useEffect(() => {
     if (!selectedId || !bridge) {
+      activeDocRef.current = null;
       setActiveDoc(null);
       return;
     }
     if (activeDoc?.id === selectedId) return;
     let cancelled = false;
     void bridge.getNote(selectedId).then((doc) => {
-      if (!cancelled) setActiveDoc(doc);
+      if (!cancelled) {
+        activeDocRef.current = doc;
+        if (doc) {
+          latestBodiesRef.current.set(doc.id, doc.body);
+        }
+        setActiveDoc(doc);
+      }
     });
     return () => {
       cancelled = true;
@@ -116,20 +132,20 @@ export function NotesTab({
     patch: { title?: string; body?: string; pinned?: boolean },
     immediate: boolean,
   ): void => {
-    const prevPending =
-      pendingPatchRef.current && pendingPatchRef.current.id === id
-        ? pendingPatchRef.current.patch
-        : {};
-    pendingPatchRef.current = { id, patch: { ...prevPending, ...patch } };
-
-    if (saveTimerRef.current !== null) {
-      window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
+    const prevPending = pendingPatchesRef.current.get(id) ?? {};
+    pendingPatchesRef.current.set(id, { ...prevPending, ...patch });
 
     if (immediate) {
-      void flushRef.current();
+      if (pendingPatchesRef.current.size === 1 && saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      void flushNotePatch(id);
     } else {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
       saveTimerRef.current = window.setTimeout(() => {
         void flushRef.current();
       }, 220);
@@ -142,6 +158,10 @@ export function NotesTab({
     setSelectedId(id);
     if (bridge) {
       const doc = await bridge.getNote(id);
+      activeDocRef.current = doc;
+      if (doc) {
+        latestBodiesRef.current.set(doc.id, doc.body);
+      }
       setActiveDoc(doc);
     }
   };
@@ -153,34 +173,58 @@ export function NotesTab({
     onNotesChange((prev) =>
       sortSummaries([docToSummary(doc), ...prev.filter((n) => n.id !== doc.id)]),
     );
+    activeDocRef.current = doc;
+    latestBodiesRef.current.set(doc.id, doc.body);
     setSelectedId(doc.id);
     setActiveDoc(doc);
   };
 
-  const handleTitleChange = (title: string): void => {
-    if (!activeDoc) return;
-    const next = { ...activeDoc, title };
-    setActiveDoc(next);
+  const handleTitleChange = (noteId: string, title: string): void => {
+    if (activeDocRef.current?.id === noteId) {
+      const next = { ...activeDocRef.current, title };
+      activeDocRef.current = next;
+      setActiveDoc(next);
+    }
     onNotesChange((prev) =>
-      prev.map((n) => (n.id === next.id ? { ...n, title } : n)),
+      prev.map((n) => (n.id === noteId ? { ...n, title } : n)),
     );
-    queuePatch(next.id, { title }, false);
+    queuePatch(noteId, { title }, false);
   };
 
-  const handleBodyChange = (body: string, immediate = false): void => {
-    if (!activeDoc) return;
-    const next = { ...activeDoc, body, excerpt: body.slice(0, 80) };
-    setActiveDoc(next);
+  const handleBodyChange = (
+    noteId: string,
+    bodyOrUpdater: string | ((prev: string) => string),
+    immediate = false,
+  ): void => {
+    const prevBody =
+      pendingPatchesRef.current.get(noteId)?.body ??
+      (activeDocRef.current?.id === noteId
+        ? activeDocRef.current.body
+        : latestBodiesRef.current.get(noteId));
+    if (prevBody === undefined) {
+      return;
+    }
+    const body =
+      typeof bodyOrUpdater === 'function' ? bodyOrUpdater(prevBody) : bodyOrUpdater;
+    const excerpt = body.slice(0, 80);
+    latestBodiesRef.current.set(noteId, body);
+    if (activeDocRef.current?.id === noteId) {
+      const next = { ...activeDocRef.current, body, excerpt };
+      activeDocRef.current = next;
+      setActiveDoc(next);
+    }
     onNotesChange((prev) =>
-      prev.map((n) => (n.id === next.id ? { ...n, excerpt: next.excerpt } : n)),
+      prev.map((n) => (n.id === noteId ? { ...n, excerpt } : n)),
     );
-    queuePatch(next.id, { body }, immediate);
+    queuePatch(noteId, { body }, immediate);
   };
 
   const handleTogglePin = (): void => {
-    if (!activeDoc) return;
-    const pinned = !activeDoc.pinned;
-    const next = { ...activeDoc, pinned };
+    if (!activeDocRef.current) return;
+    const current = activeDocRef.current;
+    const pinned = !current.pinned;
+    const next = { ...current, pinned };
+    activeDocRef.current = next;
     setActiveDoc(next);
     onNotesChange((prev) =>
       sortSummaries(prev.map((n) => (n.id === next.id ? { ...n, pinned } : n))),
@@ -189,12 +233,15 @@ export function NotesTab({
   };
 
   const handleDelete = async (): Promise<void> => {
-    if (!activeDoc || !bridge) return;
+    if (!activeDocRef.current || !bridge) return;
     await flushPendingSave();
-    const target = activeDoc;
+    const target = activeDocRef.current;
+    pendingPatchesRef.current.delete(target.id);
+    latestBodiesRef.current.delete(target.id);
     await bridge.deleteNote(target.id);
     onNotesChange((prev) => prev.filter((n) => n.id !== target.id));
     setUndoNote({ id: target.id, title: target.title });
+    activeDocRef.current = null;
     setActiveDoc(null);
     setSelectedId(null);
   };
@@ -207,6 +254,8 @@ export function NotesTab({
       onNotesChange((prev) =>
         sortSummaries([docToSummary(restored), ...prev.filter((n) => n.id !== restored.id)]),
       );
+      activeDocRef.current = restored;
+      latestBodiesRef.current.set(restored.id, restored.body);
       setSelectedId(restored.id);
       setActiveDoc(restored);
     }
@@ -221,12 +270,12 @@ export function NotesTab({
   );
 
   const handleSaveAttachment = useCallback(
-    async (mime: string, base64: string): Promise<string | null> => {
-      if (!bridge || !activeDoc?.id) return null;
-      const saved = await bridge.saveAttachment(activeDoc.id, mime, base64);
+    async (noteId: string, mime: string, base64: string): Promise<string | null> => {
+      if (!bridge) return null;
+      const saved = await bridge.saveAttachment(noteId, mime, base64);
       return saved.relPath;
     },
-    [bridge, activeDoc?.id],
+    [bridge],
   );
 
   const syncChip = (() => {

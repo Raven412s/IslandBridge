@@ -53,7 +53,7 @@ netsh advfirewall firewall delete rule name="IslandBridge LAN (TCP 47821)"
 ## Testing from Samsung Galaxy Tab A9 (`/send`)
 
 1. Launch IslandBridge on Windows and open the **Devices / Settings** tab.
-2. Note the laptop IPv4 address and the rotating 6-digit pairing PIN (or scan the QR URL).
+2. Note the laptop IPv4 address and the rotating 6-digit pairing PIN. (The QR code carries the JSON pairing payload — `hostCandidates`, `port`, `pairingPin`, `certFingerprintSha256`, and `laptopName` — for the native Android app; for browser testing, open `https://<laptop-ip>:47821/send` directly.)
 3. On the Galaxy Tab A9 (connected to the same home Wi-Fi or Windows Mobile Hotspot), open Chrome/Samsung Internet and navigate to:
 
    ```text
