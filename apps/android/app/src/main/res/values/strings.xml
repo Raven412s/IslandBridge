@@ -4,6 +4,7 @@
     <string name="accessibility_service_label">IslandBridge Edge Drop Zone</string>
     <string name="accessibility_service_description">Displays a compact glowing edge strip on the side opposite your laptop so you can drag photos, videos, and files directly to your PC without interfering with gesture navigation.</string>
 
+    <string name="tab_send">Send</string>
     <string name="tab_queue">Queue</string>
     <string name="tab_pair">Pair</string>
     <string name="tab_settings">Settings</string>
@@ -74,7 +75,7 @@
     <string name="queue_offline_snapshots">Offline snapshots: %1$s</string>
     <string name="queue_cached_locally">Cached locally</string>
     <string name="queue_empty_title">No transfers yet</string>
-    <string name="queue_empty_body">Use the Android Share Sheet in Gallery or Files to send photos, videos, and documents straight to your laptop. The built-in Companion Browser is coming next.</string>
+    <string name="queue_empty_body">Use the Send tab or the Android Share Sheet in Gallery or Files to send photos, videos, and documents straight to your laptop.</string>
     <string name="queue_multi_file_title">%1$d files</string>
     <string name="queue_fallback_transfer_title">Transfer %1$s</string>
     <string name="queue_percent_label">%1$d%%</string>
@@ -133,4 +134,56 @@
     <string name="settings_open_accessibility">Open Accessibility Settings</string>
     <string name="settings_unpair_title">Unpair Laptop?</string>
     <string name="settings_unpair_body">This removes the saved laptop token and pinned TLS certificate from this tablet. You will need to scan a new QR code to send files again.</string>
+
+    <!-- Companion Browser (Send tab) -->
+    <string name="browser_title">Send to Laptop</string>
+    <string name="browser_tab_media">Photos &amp; Videos</string>
+    <string name="browser_tab_files">Files &amp; Folders</string>
+    <string name="browser_hint_drag">Hold any item for 2s and drag to the glowing %1$s edge — or tap Send Selected.</string>
+    <string name="browser_hint_unpaired">Pair with IslandBridge Desktop on the Pair tab to send files to your laptop.</string>
+    <string name="browser_go_to_pair">Pair</string>
+    <string name="browser_send_selected">Send Selected (%1$d)</string>
+    <string name="browser_clear_selection">Clear</string>
+    <string name="browser_selected_count">%1$d selected</string>
+    <string name="browser_sending_to_laptop">Sending to %1$s…</string>
+    <string name="browser_queued_waiting">Queued — waiting for laptop</string>
+    <string name="browser_enqueue_in_progress">Preparing transfer…</string>
+    <string name="browser_enqueue_empty">Nothing selected to send.</string>
+    <string name="browser_enqueue_low_space">Not enough storage to queue files (need %1$s, available %2$s).</string>
+    <string name="browser_enqueue_error">Could not queue files: %1$s</string>
+    <string name="browser_refresh">Refresh</string>
+    <string name="browser_video_badge">VIDEO</string>
+    <string name="browser_media_permission_title">Allow photo &amp; video access</string>
+    <string name="browser_media_permission_body">Grant media access so IslandBridge can show your recent photos and videos for quick hold-to-drag sending.</string>
+    <string name="browser_grant_media">Allow Media</string>
+    <string name="browser_media_empty_title">No photos or videos found</string>
+    <string name="browser_media_empty_body">New photos, screenshots, and videos will appear here newest first.</string>
+    <string name="browser_media_partial_hint">Showing selected media. Grant full access in system settings to browse everything.</string>
+    <string name="browser_add_folder">Add Folder</string>
+    <string name="browser_send_this_folder">Send Folder</string>
+    <string name="browser_remove_folder">Remove</string>
+    <string name="browser_folders_empty_title">No folders added yet</string>
+    <string name="browser_folders_empty_body">Pick any folder with Android\'s persistent folder picker to browse subfolders and send entire directories without ZIP compression.</string>
+    <string name="browser_folder_root_label">Folders</string>
+    <string name="browser_folder_empty">This folder is empty.</string>
+    <string name="browser_folder_item_label">Folder</string>
+    <string name="browser_all_files_title">Unrestricted File Access</string>
+    <string name="browser_all_files_body">Optional on Android 11+: open system settings if you want all-files access enabled for IslandBridge.</string>
+    <string name="browser_all_files_enabled">Enabled</string>
+    <string name="browser_all_files_action">Open Settings</string>
+    <string name="browser_drag_release_label">Release to send</string>
+    <string name="browser_drag_edge_hint">Drag to %1$s edge</string>
+    <string name="browser_drag_item_count">%1$d item(s)</string>
+
+    <!-- Share Sheet receiver -->
+    <string name="share_caching_progress">Caching files for IslandBridge…</string>
+    <string name="share_not_paired_toast">Pair IslandBridge with your laptop first.</string>
+    <string name="share_no_files_toast">No readable files found in share intent.</string>
+    <plurals name="share_queued_toast">
+        <item quantity="one">Queued %1$d file for IslandBridge</item>
+        <item quantity="other">Queued %1$d files for IslandBridge</item>
+    </plurals>
+    <string name="share_low_space_message">Not enough free space to queue shared files (need %1$s, available %2$s).</string>
+    <string name="share_error_message">Could not queue shared files: %1$s</string>
+    <string name="share_error_generic">Unable to read shared content.</string>
 </resources>

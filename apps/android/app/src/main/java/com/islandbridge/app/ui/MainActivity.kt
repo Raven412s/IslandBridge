@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SwapHoriz
@@ -117,6 +118,7 @@ enum class IslandTab(
     val labelRes: Int,
     val icon: ImageVector,
 ) {
+    SEND("send", R.string.tab_send, Icons.Rounded.CloudUpload),
     QUEUE("queue", R.string.tab_queue, Icons.Rounded.SwapHoriz),
     PAIR("pair", R.string.tab_pair, Icons.Rounded.QrCodeScanner),
     SETTINGS("settings", R.string.tab_settings, Icons.Rounded.Settings),
@@ -199,11 +201,16 @@ class MainActivity : ComponentActivity() {
     private fun resolveTabFromIntent(intent: Intent?): IslandTab? =
         when (intent?.getStringExtra(TransferNotifications.EXTRA_OPEN_TAB)) {
             TransferNotifications.TAB_QUEUE -> IslandTab.QUEUE
+            TAB_PAIR -> IslandTab.PAIR
             else -> null
         }
 
     private fun resolveDefaultTab(app: IslandBridgeApp): IslandTab =
-        if (app.pairStore.getPairing() != null) IslandTab.QUEUE else IslandTab.PAIR
+        if (app.pairStore.getPairing() != null) IslandTab.SEND else IslandTab.PAIR
+
+    companion object {
+        const val TAB_PAIR = "pair"
+    }
 }
 
 @Composable
@@ -349,6 +356,12 @@ private fun IslandBridgeShell(
                         .fillMaxHeight(),
                 ) {
                     when (selectedTab) {
+                        IslandTab.SEND -> BrowserScreen(
+                            app = app,
+                            onNavigateToPair = { selectedTab = IslandTab.PAIR },
+                            modifier = Modifier.fillMaxSize(),
+                        )
+
                         IslandTab.QUEUE -> QueueScreen(
                             app = app,
                             modifier = Modifier.fillMaxSize(),
