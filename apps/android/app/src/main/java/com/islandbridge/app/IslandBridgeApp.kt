@@ -2,6 +2,7 @@ package com.islandbridge.app
 
 import android.app.Application
 import android.net.Uri
+import android.os.Looper
 import com.islandbridge.app.bg.NetworkWatcher
 import com.islandbridge.app.bg.TransferForegroundService
 import com.islandbridge.app.bg.TransferNotifications
@@ -23,6 +24,7 @@ import com.islandbridge.app.transfer.UriSnapshotter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
@@ -37,6 +39,7 @@ class IslandBridgeApp : Application() {
     private val transferMutex = Mutex()
     private val edgeListeners = CopyOnWriteArraySet<(DeviceEdge) -> Unit>()
     private val edgeBandListeners = CopyOnWriteArraySet<() -> Unit>()
+    private val pairingListeners = CopyOnWriteArraySet<() -> Unit>()
 
     @Volatile
     var activeTransferId: String? = null
@@ -164,6 +167,13 @@ class IslandBridgeApp : Application() {
     }
 
     fun notifyEdgeUpdated(edge: DeviceEdge) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            appScope.launch {
+                pairStore.updateAssignedEdge(edge)
+            }
+        } else {
+            pairStore.updateAssignedEdge(edge)
+        }
         for (listener in edgeListeners) {
             listener(edge)
         }
@@ -180,6 +190,21 @@ class IslandBridgeApp : Application() {
 
     fun notifyEdgeBandChanged() {
         for (listener in edgeBandListeners) {
+            listener()
+        }
+    }
+
+    fun addPairingListener(listener: () -> Unit): () -> Unit {
+        pairingListeners.add(listener)
+        return { pairingListeners.remove(listener) }
+    }
+
+    fun removePairingListener(listener: () -> Unit) {
+        pairingListeners.remove(listener)
+    }
+
+    fun notifyPairingChanged() {
+        for (listener in pairingListeners) {
             listener()
         }
     }

@@ -188,4 +188,11 @@
     <string name="share_error_message">Could not queue shared files: %1$s</string>
     <string name="share_cancelled_message">Share cancelled before all files were cached.</string>
     <string name="share_error_generic">Unable to read shared content.</string>
+
+    <!-- Edge overlay drag-and-drop -->
+    <plurals name="overlay_queued_toast">
+        <item quantity="one">Queued %1$d item for IslandBridge</item>
+        <item quantity="other">Queued %1$d items for IslandBridge</item>
+    </plurals>
+    <string name="overlay_low_space_toast">Not enough space to queue</string>
 </resources>

@@ -311,6 +311,7 @@ class IslandApiClient(
         listener: (LanWsEvent) -> Unit,
         onFailure: (Throwable) -> Unit = {},
         onOpen: () -> Unit = {},
+        onClosed: () -> Unit = {},
     ): WebSocket {
         val token = tokenProvider()?.takeIf { it.isNotBlank() }
         val httpUrl = parsedBaseUrl.newBuilder()
@@ -343,6 +344,10 @@ class IslandApiClient(
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     onFailure(t)
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    onClosed()
                 }
             },
         )

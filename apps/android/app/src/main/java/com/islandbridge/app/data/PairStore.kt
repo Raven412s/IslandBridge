@@ -215,6 +215,16 @@ class PairStore(
         }
     }
 
+    fun getAssignedEdge(): DeviceEdge? = synchronized(lock) {
+        val rawMeta = storage.getString(KEY_PAIRING_META) ?: return null
+        if (storage.getString(KEY_TOKEN_ENC) == null) return null
+        return try {
+            json.decodeFromString<PairingMetadataDto>(rawMeta).assignedEdge
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun updateAssignedEdge(edge: DeviceEdge) = synchronized(lock) {
         val rawMeta = storage.getString(KEY_PAIRING_META) ?: return
         val meta = try {

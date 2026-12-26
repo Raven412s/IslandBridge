@@ -249,6 +249,7 @@ fun SettingsScreen(
                     onClick = {
                         showUnpairDialog = false
                         app.pairStore.clear()
+                        app.notifyPairingChanged()
                         pairing = null
                         checkKind = CheckStatusKind.IDLE
                         checkMessage = null
