@@ -1,0 +1,453 @@
+// @vitest-environment jsdom
+import '@testing-library/jest-dom/vitest';
+import type {
+  DeviceEvent,
+  IslandBridge,
+  MediaState,
+  NetworkDiagnostics,
+  NoteDocument,
+  NotesConfig,
+  NotesEvent,
+  NoteSummary,
+  PairedDevice,
+  PairingInfo,
+  TransferEvent,
+  TransferRecord,
+} from '@islandbridge/shared';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { IslandApp } from '../src';
+
+interface MockBridgeState {
+  bridge: IslandBridge;
+  emitTransfer: (event: TransferEvent) => void;
+  emitDevice: (event: DeviceEvent) => void;
+  emitMedia: (state: MediaState) => void;
+  emitNotes: (event: NotesEvent) => void;
+  notes: NoteDocument[];
+}
+
+function toSummary(note: NoteDocument): NoteSummary {
+  return {
+    id: note.id,
+    title: note.title,
+    excerpt: note.excerpt,
+    pinned: note.pinned,
+    createdAt: note.createdAt,
+    updatedAt: note.updatedAt,
+    fileName: note.fileName,
+    trashed: note.trashed,
+    hasConflict: note.hasConflict,
+  };
+}
+
+function createMockBridge(overrides?: {
+  media?: MediaState;
+  transfers?: TransferRecord[];
+  devices?: PairedDevice[];
+  notes?: NoteDocument[];
+  pairing?: PairingInfo;
+  diagnostics?: NetworkDiagnostics;
+  notesConfig?: NotesConfig;
+  favorites?: string[];
+  pickedFolder?: string | null;
+}): MockBridgeState {
+  const transferListeners = new Set<(event: TransferEvent) => void>();
+  const deviceListeners = new Set<(event: DeviceEvent) => void>();
+  const mediaListeners = new Set<(state: MediaState) => void>();
+  const notesListeners = new Set<(event: NotesEvent) => void>();
+
+  const now = '2026-12-26T10:00:00.000Z';
+  const notes: NoteDocument[] = overrides?.notes ? [...overrides.notes] : [];
+  let trashedNote: NoteDocument | null = null;
+  let favorites = overrides?.favorites ?? ['D:\\IslandBridge\\Transfers'];
+  const devices: PairedDevice[] = overrides?.devices
+    ? [...overrides.devices]
+    : [
+        {
+          id: 'dev-tab-a9',
+          name: 'Tab A9',
+          type: 'tablet',
+          edge: 'left',
+          pairedAt: now,
+          lastSeenAt: now,
+        },
+      ];
+
+  const defaultMedia: MediaState = overrides?.media ?? {
+    playing: false,
+    title: '',
+    artist: '',
+    album: '',
+    sourceApp: '',
+    positionMs: 0,
+    durationMs: 0,
+    thumbnailDataUrl: null,
+    canSeek: false,
+    updatedAt: now,
+  };
+
+  const defaultPairing: PairingInfo = overrides?.pairing ?? {
+    laptopName: 'WORKSTATION',
+    port: 47821,
+    hostCandidates: ['192.168.1.42'],
+    pairingPin: '482910',
+    certFingerprintSha256: 'ab'.repeat(32),
+    qrPayload: '{"pin":"482910"}',
+    qrDataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    sendUrl: 'https://192.168.1.42:47821/send',
+  };
+
+  const defaultDiagnostics: NetworkDiagnostics = overrides?.diagnostics ?? {
+    hostCandidates: ['192.168.1.42'],
+    vpnDetected: false,
+    vpnInterfaces: [],
+    firewallCommand: 'netsh advfirewall firewall add rule name="IslandBridge" dir=in action=allow protocol=TCP localport=47821 profile=private,public',
+    recommendedHint: null,
+  };
+
+  const defaultNotesConfig: NotesConfig = overrides?.notesConfig ?? {
+    internalDir: 'C:\\Users\\Demo\\AppData\\Local\\IslandBridge\\notes-internal',
+    externalDir: null,
+    externalAvailable: false,
+    lastSyncAt: null,
+    conflictCount: 0,
+    trashCount: 0,
+  };
+
+  const transfers: TransferRecord[] = overrides?.transfers ? [...overrides.transfers] : [];
+
+  const bridge: IslandBridge = {
+    setInteractiveRects: vi.fn(async () => undefined),
+    setFocusable: vi.fn(async () => undefined),
+    setFullscreenHide: vi.fn(async () => undefined),
+    getDisplayInfo: vi.fn(async () => ({
+      width: 1920,
+      height: 1080,
+      workAreaWidth: 1920,
+      workAreaHeight: 1040,
+      scaleFactor: 1,
+    })),
+
+    listTransfers: vi.fn(async () => [...transfers]),
+    pickDestinationFolder: vi.fn(async () =>
+      overrides?.pickedFolder === undefined ? 'D:\\Drops\\Inbox' : overrides.pickedFolder,
+    ),
+    acceptTransfer: vi.fn(async (transferId, destDir, conflictPolicy) => {
+      const existing = transfers.find((t) => t.id === transferId);
+      const updated: TransferRecord = existing
+        ? { ...existing, status: 'ACCEPTED', destDir, conflictPolicy }
+        : {
+            id: transferId,
+            deviceId: 'dev-tab-a9',
+            deviceName: 'Tab A9',
+            edge: 'left',
+            status: 'ACCEPTED',
+            destDir,
+            conflictPolicy,
+            files: [],
+            totalBytes: 0,
+            bytesReceived: 0,
+            createdAt: now,
+            updatedAt: now,
+          };
+      const idx = transfers.findIndex((t) => t.id === transferId);
+      if (idx >= 0) transfers[idx] = updated;
+      return updated;
+    }),
+    cancelTransfer: vi.fn(async () => undefined),
+    pauseTransfer: vi.fn(async () => undefined),
+    resumeTransfer: vi.fn(async (transferId): Promise<TransferRecord> => {
+      const existing = transfers.find((t) => t.id === transferId)!;
+      return { ...existing, status: 'TRANSFERRING' };
+    }),
+    openInExplorer: vi.fn(async () => undefined),
+    startDragOut: vi.fn(async () => ({ ok: true })),
+    dismissTransfer: vi.fn(async () => undefined),
+    getDriveFreeSpace: vi.fn(async () => 128 * 1024 * 1024 * 1024),
+    listFavoriteFolders: vi.fn(async () => [...favorites]),
+    setFavoriteFolders: vi.fn(async (dirs) => {
+      favorites = [...dirs];
+      return [...favorites];
+    }),
+    onTransferEvent: vi.fn((cb) => {
+      transferListeners.add(cb);
+      return () => {
+        transferListeners.delete(cb);
+      };
+    }),
+
+    getPairingInfo: vi.fn(async () => defaultPairing),
+    listDevices: vi.fn(async () => [...devices]),
+    updateDeviceEdge: vi.fn(async (deviceId, edge) => {
+      const idx = devices.findIndex((d) => d.id === deviceId);
+      const updated: PairedDevice = {
+        ...devices[idx]!,
+        edge,
+      };
+      devices[idx] = updated;
+      return updated;
+    }),
+    unpairDevice: vi.fn(async () => undefined),
+    rotatePairingPin: vi.fn(async () => '654321'),
+    getNetworkDiagnostics: vi.fn(async () => defaultDiagnostics),
+    onDeviceEvent: vi.fn((cb) => {
+      deviceListeners.add(cb);
+      return () => {
+        deviceListeners.delete(cb);
+      };
+    }),
+
+    getMediaState: vi.fn(async () => defaultMedia),
+    mediaCommand: vi.fn(async () => undefined),
+    onMediaState: vi.fn((cb) => {
+      mediaListeners.add(cb);
+      return () => {
+        mediaListeners.delete(cb);
+      };
+    }),
+
+    listNotes: vi.fn(async () => notes.map(toSummary)),
+    getNote: vi.fn(async (id) => notes.find((n) => n.id === id) ?? null),
+    createNote: vi.fn(async (draft) => {
+      const id = `note-${notes.length + 1}`;
+      const doc: NoteDocument = {
+        id,
+        title: draft.title ?? 'Untitled note',
+        body: draft.body,
+        excerpt: draft.body.slice(0, 80),
+        pinned: Boolean(draft.pinned),
+        createdAt: now,
+        updatedAt: now,
+        fileName: `${id}.md`,
+        extraFrontmatter: {},
+      };
+      notes.unshift(doc);
+      return doc;
+    }),
+    updateNote: vi.fn(async (id, patch) => {
+      const idx = notes.findIndex((n) => n.id === id);
+      const current = notes[idx]!;
+      const updated: NoteDocument = {
+        ...current,
+        ...patch,
+        excerpt: (patch.body ?? current.body).slice(0, 80),
+        updatedAt: now,
+      };
+      notes[idx] = updated;
+      return updated;
+    }),
+    deleteNote: vi.fn(async (id) => {
+      const idx = notes.findIndex((n) => n.id === id);
+      if (idx >= 0) {
+        trashedNote = notes[idx]!;
+        notes.splice(idx, 1);
+      }
+    }),
+    restoreNote: vi.fn(async (id) => {
+      if (trashedNote && trashedNote.id === id) {
+        notes.unshift(trashedNote);
+        const restored = trashedNote;
+        trashedNote = null;
+        return restored;
+      }
+      return null;
+    }),
+    emptyTrash: vi.fn(async () => {
+      trashedNote = null;
+    }),
+    saveAttachment: vi.fn(async () => ({ relPath: 'attachments/sample.png' })),
+    readAttachmentDataUrl: vi.fn(async () => null),
+    getNotesConfig: vi.fn(async () => defaultNotesConfig),
+    chooseExternalNotesFolder: vi.fn(async () => null),
+    openNotesFolder: vi.fn(async () => undefined),
+    onNotesEvent: vi.fn((cb) => {
+      notesListeners.add(cb);
+      return () => {
+        notesListeners.delete(cb);
+      };
+    }),
+  };
+
+  return {
+    bridge,
+    notes,
+    emitTransfer: (event) => transferListeners.forEach((cb) => cb(event)),
+    emitDevice: (event) => deviceListeners.forEach((cb) => cb(event)),
+    emitMedia: (state) => mediaListeners.forEach((cb) => cb(state)),
+    emitNotes: (event) => notesListeners.forEach((cb) => cb(event)),
+  };
+}
+
+beforeAll(() => {
+  if (!globalThis.ResizeObserver) {
+    globalThis.ResizeObserver = class {
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void {}
+    } as unknown as typeof ResizeObserver;
+  }
+  if (!window.matchMedia) {
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+  }
+});
+
+beforeEach(() => {
+  vi.clearAllMocks();
+});
+
+afterEach(() => {
+  cleanup();
+});
+
+describe('IslandApp', () => {
+  it('displays active media title in the compact pill when playing', async () => {
+    const mock = createMockBridge({
+      media: {
+        playing: true,
+        title: 'Midnight City',
+        artist: 'M83',
+        album: 'Hurry Up, We Are Dreaming',
+        sourceApp: 'Spotify',
+        positionMs: 45_000,
+        durationMs: 243_000,
+        thumbnailDataUrl: null,
+        canSeek: true,
+        updatedAt: '2026-12-26T10:00:00.000Z',
+      },
+    });
+    window.islandBridge = mock.bridge;
+
+    render(<IslandApp />);
+
+    expect(await screen.findByText('Midnight City')).toBeInTheDocument();
+  });
+
+  it('shows directional EdgeGlow and TransferOfferCard on WAITING_DEST and accepts into picked folder', async () => {
+    const offer: TransferRecord = {
+      id: 'tx-101',
+      deviceId: 'dev-tab-a9',
+      deviceName: 'Tab A9',
+      edge: 'right',
+      status: 'WAITING_DEST',
+      conflictPolicy: 'keep_both',
+      files: [
+        {
+          fileId: 'f-1',
+          relativePath: 'Trips/beach.mp4',
+          sizeBytes: 256 * 1024 * 1024,
+          mimeType: 'video/mp4',
+          bytesReceived: 0,
+          status: 'WAITING_DEST',
+        },
+      ],
+      totalBytes: 256 * 1024 * 1024,
+      bytesReceived: 0,
+      createdAt: '2026-12-26T10:00:00.000Z',
+      updatedAt: '2026-12-26T10:00:00.000Z',
+    };
+
+    const mock = createMockBridge({
+      transfers: [offer],
+      pickedFolder: 'E:\\Videos\\TabDrops',
+    });
+    window.islandBridge = mock.bridge;
+
+    render(<IslandApp />);
+
+    const glow = await screen.findByTestId('edge-glow');
+    expect(glow).toHaveAttribute('data-edge', 'right');
+    expect(glow).toHaveTextContent(/Tab A9/);
+    expect(screen.getByTestId('transfer-offer-card')).toHaveTextContent(/Tab A9/);
+
+    const chooseBtn = await screen.findByRole('button', { name: /Choose folder…/i });
+    fireEvent.click(chooseBtn);
+
+    await waitFor(() => {
+      expect(mock.bridge.pickDestinationFolder).toHaveBeenCalledTimes(1);
+      expect(mock.bridge.acceptTransfer).toHaveBeenCalledWith(
+        'tx-101',
+        'E:\\Videos\\TabDrops',
+        'keep_both',
+      );
+    });
+  });
+
+  it('creates a note, toggles a checklist line, deletes, and restores via Undo', async () => {
+    const mock = createMockBridge({ notes: [] });
+    window.islandBridge = mock.bridge;
+
+    render(<IslandApp />);
+
+    // Open island and switch to Notes tab
+    fireEvent.click(await screen.findByTestId('compact-pill'));
+    fireEvent.click(await screen.findByRole('tab', { name: /Notes/i }));
+
+    // Create a note
+    fireEvent.click(await screen.findByRole('button', { name: /New note/i }));
+    await waitFor(() => expect(mock.bridge.createNote).toHaveBeenCalledTimes(1));
+
+    // Edit note body to include a checklist item
+    const editor = await screen.findByRole('textbox', { name: /Note body/i });
+    fireEvent.change(editor, { target: { value: '- [ ] Pack USB-C cable' } });
+
+    // Switch to Preview/rendered checklist mode if separate, or click checkbox directly
+    const checkbox = await screen.findByRole('checkbox', { name: /Pack USB-C cable/i });
+    fireEvent.click(checkbox);
+
+    await waitFor(() => {
+      expect(mock.bridge.updateNote).toHaveBeenCalledWith(
+        'note-1',
+        expect.objectContaining({ body: '- [x] Pack USB-C cable' }),
+      );
+    });
+
+    // Delete note and verify Undo toast restores it
+    fireEvent.click(screen.getByRole('button', { name: /Delete note/i }));
+    await waitFor(() => expect(mock.bridge.deleteNote).toHaveBeenCalledWith('note-1'));
+
+    const undoBtn = await screen.findByRole('button', { name: /Undo/i });
+    fireEvent.click(undoBtn);
+    await waitFor(() => expect(mock.bridge.restoreNote).toHaveBeenCalledWith('note-1'));
+  });
+
+  it('renders QR image, updates device edge, and shows VPN warning banner in Devices/Settings', async () => {
+    const mock = createMockBridge({
+      diagnostics: {
+        hostCandidates: ['10.8.0.2', '192.168.1.42'],
+        vpnDetected: true,
+        vpnInterfaces: ['WireGuard Tunnel'],
+        firewallCommand:
+          'netsh advfirewall firewall add rule name="IslandBridge" dir=in action=allow protocol=TCP localport=47821 profile=private,public',
+        recommendedHint: 'Split-tunnel LAN traffic or pause VPN while pairing.',
+      },
+    });
+    window.islandBridge = mock.bridge;
+
+    render(<IslandApp />);
+
+    fireEvent.click(await screen.findByTestId('compact-pill'));
+    fireEvent.click(await screen.findByRole('tab', { name: /Devices|Settings/i }));
+
+    const qrImg = await screen.findByRole('img', { name: /Pairing QR/i });
+    expect(qrImg).toHaveAttribute('src', expect.stringMatching(/^data:image\/png;base64,/));
+
+    expect(await screen.findByText(/VPN detected/i)).toBeInTheDocument();
+
+    const rightEdgeBtn = screen.getByRole('button', { name: /^Right$/i });
+    fireEvent.click(rightEdgeBtn);
+
+    await waitFor(() => {
+      expect(mock.bridge.updateDeviceEdge).toHaveBeenCalledWith('dev-tab-a9', 'right');
+    });
+  });
+});
