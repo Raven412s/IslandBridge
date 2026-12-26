@@ -84,13 +84,17 @@ class ShareReceiverActivity : ComponentActivity() {
                 }
             } catch (e: CancellationException) {
                 revealJob.cancel()
+                TransferNotifications.showEnqueueError(
+                    applicationContext,
+                    getString(R.string.share_cancelled_message),
+                )
                 throw e
             } catch (e: Exception) {
                 revealJob.cancel()
                 val detail = e.message?.takeIf { it.isNotBlank() }
                     ?: getString(R.string.share_error_generic)
                 val msg = getString(R.string.share_error_message, detail)
-                TransferNotifications.showFailed(this@ShareReceiverActivity, null, msg)
+                TransferNotifications.showEnqueueError(applicationContext, msg)
                 withContext(Dispatchers.Main.immediate) {
                     Toast.makeText(this@ShareReceiverActivity, msg, Toast.LENGTH_LONG).show()
                     finish()
@@ -116,7 +120,7 @@ class ShareReceiverActivity : ComponentActivity() {
                     Formatters.formatBytes(result.requiredBytes),
                     Formatters.formatBytes(result.availableBytes),
                 )
-                TransferNotifications.showFailed(this, null, msg)
+                TransferNotifications.showEnqueueError(applicationContext, msg)
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
             }
 
@@ -126,7 +130,7 @@ class ShareReceiverActivity : ComponentActivity() {
 
             is EnqueueResult.Error -> {
                 val msg = getString(R.string.share_error_message, result.message)
-                TransferNotifications.showFailed(this, null, msg)
+                TransferNotifications.showEnqueueError(applicationContext, msg)
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
             }
         }
@@ -207,7 +211,7 @@ class ShareReceiverActivity : ComponentActivity() {
             }
         }
 
-        return collected.toList()
+        return collected.filter { TransferEnqueueHelper.isAllowedShareScheme(it.scheme) }
     }
 
     private fun readSingleStreamUri(intent: Intent): Uri? =

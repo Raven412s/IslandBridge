@@ -13,6 +13,8 @@ import com.islandbridge.app.model.MIN_FREE_SPACE_MARGIN_BYTES
 import com.islandbridge.app.model.TransferState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileNotFoundException
@@ -39,6 +41,11 @@ data class SafEntry(
     val isDirectory: Boolean,
 )
 
+sealed class SafListResult {
+    data class Success(val entries: List<SafEntry>) : SafListResult()
+    data class Error(val message: String) : SafListResult()
+}
+
 sealed class EnqueueResult {
     data class Queued(
         val transferId: String,
@@ -62,6 +69,10 @@ object TransferEnqueueHelper {
     private val windowsReservedCharsRegex = Regex("[:*?\"<>|]")
     private const val DEFAULT_MIME = "application/octet-stream"
     private const val DEFAULT_FILE_NAME = "file"
+    private const val CONTENT_SCHEME = "content"
+
+    fun isAllowedShareScheme(scheme: String?): Boolean =
+        scheme != null && scheme.equals(CONTENT_SCHEME, ignoreCase = true)
 
     fun sanitizeRelativePath(raw: String): String {
         val segments = sanitizeSegments(raw)
@@ -114,6 +125,19 @@ object TransferEnqueueHelper {
         val rawItems = ArrayList<PendingUriItem>(uniqueUris.size)
 
         for ((index, uri) in uniqueUris.withIndex()) {
+            if (requiresSnapshot && !isAllowedShareScheme(uri.scheme)) {
+                rawItems.add(
+                    PendingUriItem(
+                        uri = uri,
+                        relativePath = buildFallbackName(uri, DEFAULT_MIME, index + 1),
+                        sizeBytes = -1L,
+                        mimeType = DEFAULT_MIME,
+                        requiresSnapshot = true,
+                    ),
+                )
+                continue
+            }
+
             val mimeType = try {
                 resolver.getType(uri)?.takeIf { it.isNotBlank() } ?: DEFAULT_MIME
             } catch (_: Exception) {
@@ -203,9 +227,14 @@ object TransferEnqueueHelper {
 
         val collected = ArrayList<PendingUriItem>()
         while (queue.isNotEmpty()) {
+            coroutineContext.ensureActive()
             val (dirDocId, folderPath) = queue.removeFirst()
-            val children = listSafChildrenInternal(context, treeUri, dirDocId)
+            val children = when (val listed = listSafChildrenInternal(context, treeUri, dirDocId)) {
+                is SafListResult.Success -> listed.entries
+                is SafListResult.Error -> throw IOException(listed.message)
+            }
             for (child in children) {
+                coroutineContext.ensureActive()
                 if (child.isDirectory) {
                     if (visitedDocIds.add(child.documentId)) {
                         queue.add(child.documentId to joinRelativePath(folderPath, child.name))
@@ -233,7 +262,7 @@ object TransferEnqueueHelper {
         context: Context,
         treeUri: Uri,
         parentDocId: String,
-    ): List<SafEntry> = withContext(Dispatchers.IO) {
+    ): SafListResult = withContext(Dispatchers.IO) {
         listSafChildrenInternal(context, treeUri, parentDocId)
     }
 
@@ -269,6 +298,14 @@ object TransferEnqueueHelper {
         triggerImmediate: Boolean = true,
     ): EnqueueResult = withContext(Dispatchers.IO) {
         if (items.isEmpty()) return@withContext EnqueueResult.Empty
+
+        for (item in items) {
+            if (item.requiresSnapshot && !isAllowedShareScheme(item.uri.scheme)) {
+                return@withContext EnqueueResult.Error(
+                    "Unsupported URI scheme for shared item: ${item.uri.scheme ?: "none"}",
+                )
+            }
+        }
 
         val transferId = UUID.randomUUID().toString()
         val uniquePaths = deduplicateRelativePaths(items.map { it.relativePath })
@@ -325,6 +362,7 @@ object TransferEnqueueHelper {
                             app.contentResolver.openInputStream(item.uri)
                                 ?: throw FileNotFoundException("Cannot open shared URI for $relPath")
                         },
+                        isCancelled = { !coroutineContext.isActive },
                     )
                     anySnapshotted = true
 
@@ -359,7 +397,13 @@ object TransferEnqueueHelper {
                     val resolvedSize = if (item.sizeBytes >= 0L) {
                         item.sizeBytes
                     } else {
-                        queryAssetLengthOrNegative(app, item.uri).coerceAtLeast(0L)
+                        queryAssetLengthOrNegative(app, item.uri)
+                    }
+                    if (resolvedSize < 0L) {
+                        app.snapshotter.deleteTransferSnapshots(transferId)
+                        return@withContext EnqueueResult.Error(
+                            "Unable to determine file size for $relPath",
+                        )
                     }
                     fileEntities.add(
                         TransferFileEntity(
@@ -439,7 +483,7 @@ object TransferEnqueueHelper {
         context: Context,
         treeUri: Uri,
         parentDocId: String,
-    ): List<SafEntry> {
+    ): SafListResult {
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
         val projection = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -449,24 +493,26 @@ object TransferEnqueueHelper {
         )
         val entries = ArrayList<SafEntry>()
         try {
-            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-                val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
-                val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+            val cursor = context.contentResolver.query(childrenUri, projection, null, null, null)
+                ?: return SafListResult.Error("Unable to read folder contents.")
+            cursor.use { c ->
+                val idIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                val sizeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
 
-                while (cursor.moveToNext()) {
-                    if (idIdx < 0 || cursor.isNull(idIdx)) continue
-                    val docId = cursor.getString(idIdx) ?: continue
-                    val rawName = if (nameIdx >= 0 && !cursor.isNull(nameIdx)) cursor.getString(nameIdx) else null
+                while (c.moveToNext()) {
+                    if (idIdx < 0 || c.isNull(idIdx)) continue
+                    val docId = c.getString(idIdx) ?: continue
+                    val rawName = if (nameIdx >= 0 && !c.isNull(nameIdx)) c.getString(nameIdx) else null
                     val name = rawName?.takeIf { it.isNotBlank() } ?: docId
-                    val mime = if (mimeIdx >= 0 && !cursor.isNull(mimeIdx)) {
-                        cursor.getString(mimeIdx) ?: DEFAULT_MIME
+                    val mime = if (mimeIdx >= 0 && !c.isNull(mimeIdx)) {
+                        c.getString(mimeIdx) ?: DEFAULT_MIME
                     } else {
                         DEFAULT_MIME
                     }
-                    val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
-                        cursor.getLong(sizeIdx).takeIf { it >= 0L } ?: -1L
+                    val size = if (sizeIdx >= 0 && !c.isNull(sizeIdx)) {
+                        c.getLong(sizeIdx).takeIf { it >= 0L } ?: -1L
                     } else {
                         -1L
                     }
@@ -484,13 +530,22 @@ object TransferEnqueueHelper {
                     )
                 }
             }
-        } catch (_: Exception) {
-            return emptyList()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: SecurityException) {
+            return SafListResult.Error(
+                e.message?.takeIf { it.isNotBlank() } ?: "Folder access permission was revoked.",
+            )
+        } catch (e: Exception) {
+            return SafListResult.Error(
+                e.message?.takeIf { it.isNotBlank() } ?: "Could not read folder contents.",
+            )
         }
-        return entries.sortedWith(
+        val sorted = entries.sortedWith(
             compareByDescending<SafEntry> { it.isDirectory }
                 .thenBy { it.name.lowercase(Locale.ROOT) },
         )
+        return SafListResult.Success(sorted)
     }
 
     private fun sanitizeSegments(raw: String): List<String> {

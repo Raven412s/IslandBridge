@@ -2,14 +2,26 @@ package com.islandbridge.app
 
 import com.islandbridge.app.model.DeviceEdge
 import com.islandbridge.app.model.EdgeMirror
+import com.islandbridge.app.transfer.FreeSpaceProvider
 import com.islandbridge.app.transfer.TransferEnqueueHelper
+import com.islandbridge.app.transfer.UriSnapshotter
 import com.islandbridge.app.ui.EdgeReleaseMath
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.io.InputStream
+import java.util.concurrent.CancellationException
+import java.util.concurrent.atomic.AtomicBoolean
 
 class HoldToDragMathTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
 
     private val width = 1200f
     private val height = 800f
@@ -148,5 +160,56 @@ class HoldToDragMathTest {
             ),
             result,
         )
+    }
+
+    @Test
+    fun allowedShareSchemeOnlyPermitsContentScheme() {
+        assertTrue(TransferEnqueueHelper.isAllowedShareScheme("content"))
+        assertTrue(TransferEnqueueHelper.isAllowedShareScheme("CONTENT"))
+        assertTrue(TransferEnqueueHelper.isAllowedShareScheme("Content"))
+        assertFalse(TransferEnqueueHelper.isAllowedShareScheme("file"))
+        assertFalse(TransferEnqueueHelper.isAllowedShareScheme("http"))
+        assertFalse(TransferEnqueueHelper.isAllowedShareScheme("https"))
+        assertFalse(TransferEnqueueHelper.isAllowedShareScheme("android.resource"))
+        assertFalse(TransferEnqueueHelper.isAllowedShareScheme(""))
+        assertFalse(TransferEnqueueHelper.isAllowedShareScheme(null))
+    }
+
+    @Test
+    fun uriSnapshotterAbortsAndDeletesPartialFileWhenCancelled() {
+        val queueRoot = tempFolder.newFolder("queue")
+        val alwaysEnoughSpace = object : FreeSpaceProvider {
+            override fun availableBytes(dir: File): Long = 1024L * 1024L * 1024L
+        }
+        val snapshotter = UriSnapshotter(queueRootDir = queueRoot, freeSpace = alwaysEnoughSpace)
+        val cancelled = AtomicBoolean(false)
+        var reads = 0
+        val stream = object : InputStream() {
+            override fun read(): Int = 0
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                reads++
+                if (reads >= 2) {
+                    cancelled.set(true)
+                }
+                b.fill(0x2A, off, off + len)
+                return len
+            }
+        }
+
+        try {
+            snapshotter.snapshot(
+                transferId = "tx-cancel",
+                fileId = "file-1",
+                expectedSizeBytes = 256L * 1024L,
+                openStream = { stream },
+                isCancelled = { cancelled.get() },
+            )
+            fail("Expected CancellationException when isCancelled flips true")
+        } catch (_: CancellationException) {
+            // Expected cooperative cancellation.
+        }
+
+        assertFalse(File(queueRoot, "tx-cancel/file-1").exists())
+        assertFalse(File(queueRoot, "tx-cancel").exists())
     }
 }

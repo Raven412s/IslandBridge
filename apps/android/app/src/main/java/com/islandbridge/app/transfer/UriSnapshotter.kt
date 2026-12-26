@@ -6,6 +6,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.util.concurrent.CancellationException
 
 class InsufficientSpaceException(
     val requiredBytes: Long,
@@ -47,9 +48,13 @@ class UriSnapshotter(
         transferId: String,
         fileId: String,
         expectedSizeBytes: Long,
+        isCancelled: () -> Boolean = { false },
         openStream: () -> InputStream,
     ): SnapshotResult {
         require(expectedSizeBytes >= 0L) { "expectedSizeBytes must be >= 0 (got $expectedSizeBytes)" }
+        if (isCancelled()) {
+            throw CancellationException("Snapshot cancelled before start")
+        }
         val safeTransferId = validateSegment("transferId", transferId)
         val safeFileId = validateSegment("fileId", fileId)
 
@@ -81,6 +86,9 @@ class UriSnapshotter(
             openStream().use { input ->
                 FileOutputStream(targetFile).use { output ->
                     while (true) {
+                        if (isCancelled()) {
+                            throw CancellationException("Snapshot cancelled during copy")
+                        }
                         val read = input.read(buffer)
                         if (read == -1) break
                         output.write(buffer, 0, read)

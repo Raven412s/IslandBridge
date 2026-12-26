@@ -166,6 +166,7 @@
     <string name="browser_folders_empty_body">Pick any folder with Android\'s persistent folder picker to browse subfolders and send entire directories without ZIP compression.</string>
     <string name="browser_folder_root_label">Folders</string>
     <string name="browser_folder_empty">This folder is empty.</string>
+    <string name="browser_folder_read_error">Could not read folder: %1$s</string>
     <string name="browser_folder_item_label">Folder</string>
     <string name="browser_all_files_title">Unrestricted File Access</string>
     <string name="browser_all_files_body">Optional on Android 11+: open system settings if you want all-files access enabled for IslandBridge.</string>
@@ -185,5 +186,6 @@
     </plurals>
     <string name="share_low_space_message">Not enough free space to queue shared files (need %1$s, available %2$s).</string>
     <string name="share_error_message">Could not queue shared files: %1$s</string>
+    <string name="share_cancelled_message">Share cancelled before all files were cached.</string>
     <string name="share_error_generic">Unable to read shared content.</string>
 </resources>

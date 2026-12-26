@@ -118,6 +118,7 @@ import com.islandbridge.app.model.EdgeMirror
 import com.islandbridge.app.transfer.EnqueueResult
 import com.islandbridge.app.transfer.PendingUriItem
 import com.islandbridge.app.transfer.SafEntry
+import com.islandbridge.app.transfer.SafListResult
 import com.islandbridge.app.transfer.TransferEnqueueHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -194,6 +195,7 @@ fun BrowserScreen(
     var activeTree by remember { mutableStateOf<PersistedTreeRoot?>(null) }
     val breadcrumbs = remember { mutableStateListOf<FolderBreadcrumb>() }
     var safEntries by remember { mutableStateOf<List<SafEntry>>(emptyList()) }
+    var safError by remember { mutableStateOf<String?>(null) }
     var safLoading by remember { mutableStateOf(false) }
     var safRefreshNonce by remember { mutableIntStateOf(0) }
     val selectedSaf = remember { mutableStateMapOf<String, SafEntry>() }
@@ -290,12 +292,24 @@ fun BrowserScreen(
     LaunchedEffect(activeTree, breadcrumbs.size, safRefreshNonce) {
         val tree = activeTree ?: run {
             safEntries = emptyList()
+            safError = null
             return@LaunchedEffect
         }
         val currentDocId = breadcrumbs.lastOrNull()?.documentId ?: tree.rootDocId
         safLoading = true
+        safError = null
         try {
-            safEntries = TransferEnqueueHelper.listSafChildren(context, tree.treeUri, currentDocId)
+            when (val listed = TransferEnqueueHelper.listSafChildren(context, tree.treeUri, currentDocId)) {
+                is SafListResult.Success -> {
+                    safEntries = listed.entries
+                    safError = null
+                }
+
+                is SafListResult.Error -> {
+                    safEntries = emptyList()
+                    safError = listed.message
+                }
+            }
         } finally {
             safLoading = false
         }
@@ -308,12 +322,12 @@ fun BrowserScreen(
                     snackbarHostState.showSnackbar(message)
                 } catch (_: CancellationException) {
                     if (notifyIfDetached) {
-                        TransferNotifications.showFailed(app, null, message)
+                        TransferNotifications.showEnqueueError(app, message)
                     }
                 }
             }
         } else if (notifyIfDetached) {
-            TransferNotifications.showFailed(app, null, message)
+            TransferNotifications.showEnqueueError(app, message)
         }
     }
 
@@ -420,7 +434,10 @@ fun BrowserScreen(
 
     fun sendSafEntries(tree: PersistedTreeRoot, entries: List<SafEntry>, clearAfter: Boolean) {
         if (entries.isEmpty()) return
+        // Capture Compose snapshot state on the main thread before entering app.appScope (IO).
+        val inSubfolder = breadcrumbs.size > 1
         val currentFolder = breadcrumbs.lastOrNull()?.name
+        val folderPrefix = if (inSubfolder && !currentFolder.isNullOrBlank()) currentFolder else null
         enqueueResolvedItems(
             producer = {
                 val collected = ArrayList<PendingUriItem>()
@@ -430,19 +447,14 @@ fun BrowserScreen(
                             context = context,
                             treeUri = tree.treeUri,
                             startDocId = entry.documentId,
-                            startFolderPath = TransferEnqueueHelper.sanitizeRelativePath(entry.name),
+                            startFolderPath = TransferEnqueueHelper.joinRelativePath(folderPrefix, entry.name),
                         )
                         collected.addAll(subItems)
                     } else {
-                        val rel = if (breadcrumbs.size > 1 && !currentFolder.isNullOrBlank()) {
-                            TransferEnqueueHelper.joinRelativePath(currentFolder, entry.name)
-                        } else {
-                            TransferEnqueueHelper.sanitizeRelativePath(entry.name)
-                        }
                         collected.add(
                             PendingUriItem(
                                 uri = entry.uri,
-                                relativePath = rel,
+                                relativePath = TransferEnqueueHelper.joinRelativePath(folderPrefix, entry.name),
                                 sizeBytes = entry.sizeBytes,
                                 mimeType = entry.mimeType.ifBlank { "application/octet-stream" },
                                 requiresSnapshot = false,
@@ -728,6 +740,7 @@ fun BrowserScreen(
                         activeTree = activeTree,
                         breadcrumbs = breadcrumbs,
                         entries = safEntries,
+                        errorMessage = safError,
                         loading = safLoading,
                         selectedSaf = selectedSaf,
                         allFilesGranted = allFilesGranted,
@@ -1156,6 +1169,7 @@ private fun FilesBrowserContent(
     activeTree: PersistedTreeRoot?,
     breadcrumbs: List<FolderBreadcrumb>,
     entries: List<SafEntry>,
+    errorMessage: String?,
     loading: Boolean,
     selectedSaf: Map<String, SafEntry>,
     allFilesGranted: Boolean,
@@ -1266,6 +1280,32 @@ private fun FilesBrowserContent(
                         contentAlignment = Alignment.Center,
                     ) {
                         CircularProgressIndicator(color = IslandColors.Accent)
+                    }
+                }
+            } else if (errorMessage != null) {
+                item(key = "saf_error") {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        color = IslandColors.ErrorContainer,
+                        border = BorderStroke(1.dp, IslandColors.Error.copy(alpha = 0.45f)),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.WarningAmber,
+                                contentDescription = null,
+                                tint = IslandColors.Error,
+                            )
+                            Text(
+                                text = stringResource(R.string.browser_folder_read_error, errorMessage),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color(0xFFFCA5A5),
+                            )
+                        }
                     }
                 }
             } else if (entries.isEmpty()) {
@@ -1642,7 +1682,11 @@ private fun queryMediaCollection(
                 } else {
                     if (isVideo) "video/*" else "image/*"
                 }
-                val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
+                val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                    cursor.getLong(sizeIdx).takeIf { it >= 0L } ?: -1L
+                } else {
+                    -1L
+                }
                 val dateAdded = if (dateIdx >= 0 && !cursor.isNull(dateIdx)) cursor.getLong(dateIdx) else 0L
                 val duration = if (durIdx >= 0 && !cursor.isNull(durIdx)) cursor.getLong(durIdx) else 0L
                 out.add(
@@ -1651,7 +1695,7 @@ private fun queryMediaCollection(
                         uri = uri,
                         name = name,
                         mimeType = mime,
-                        sizeBytes = size.coerceAtLeast(0L),
+                        sizeBytes = size,
                         dateAddedSec = dateAdded,
                         durationMs = duration.coerceAtLeast(0L),
                         isVideo = isVideo,

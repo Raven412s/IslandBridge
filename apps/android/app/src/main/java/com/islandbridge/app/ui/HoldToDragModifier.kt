@@ -310,16 +310,6 @@ fun HoldToDragOverlay(
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
-    val pulseTransition = rememberInfiniteTransition(label = "edgePulse")
-    val pulseAlpha by pulseTransition.animateFloat(
-        initialValue = 0.55f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 700),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "edgePulseAlpha",
-    )
 
     Box(
         modifier = modifier
@@ -330,6 +320,7 @@ fun HoldToDragOverlay(
             },
     ) {
         if (showAmbientRail || state.isArmed) {
+            val pulseAlpha = if (state.isArmed) rememberEdgePulseAlpha() else 0f
             SendingEdgeRail(
                 sendingEdge = sendingEdge,
                 armed = state.isArmed,
@@ -437,6 +428,21 @@ fun HoldToDragOverlay(
             }
         }
     }
+}
+
+@Composable
+private fun rememberEdgePulseAlpha(): Float {
+    val pulseTransition = rememberInfiniteTransition(label = "edgePulse")
+    val pulseAlpha by pulseTransition.animateFloat(
+        initialValue = 0.55f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 700),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "edgePulseAlpha",
+    )
+    return pulseAlpha
 }
 
 @Composable

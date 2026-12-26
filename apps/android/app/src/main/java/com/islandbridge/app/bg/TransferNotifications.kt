@@ -24,6 +24,7 @@ object TransferNotifications {
     const val NOTIFICATION_ID_COMPLETED = 1002
     const val NOTIFICATION_ID_FAILED = 1003
     const val NOTIFICATION_ID_WAITING = 1004
+    const val NOTIFICATION_ID_ENQUEUE_ERROR = 1005
 
     const val EXTRA_OPEN_TAB = "open_tab"
     const val TAB_QUEUE = "queue"
@@ -33,6 +34,7 @@ object TransferNotifications {
     private const val REQ_OPEN_QUEUE_COMPLETED = 2002
     private const val REQ_OPEN_QUEUE_FAILED = 2003
     private const val REQ_OPEN_QUEUE_WAITING = 2004
+    private const val REQ_OPEN_QUEUE_ENQUEUE_ERROR = 2005
     private const val REQ_ACTION_PAUSE = 2010
     private const val REQ_ACTION_CANCEL = 2011
     private const val REQ_ACTION_RETRY_FAILED = 2012
@@ -225,6 +227,21 @@ object TransferNotifications {
             .addAction(android.R.drawable.ic_menu_view, "Open Queue", openQueueIntent)
             .build()
         safeNotify(context, NOTIFICATION_ID_FAILED, notification)
+    }
+
+    fun showEnqueueError(context: Context, message: String) {
+        val cleanReason = message.ifBlank { "Unable to queue files" }
+        val openQueueIntent = openQueuePendingIntent(context, REQ_OPEN_QUEUE_ENQUEUE_ERROR)
+        val notification = NotificationCompat.Builder(context, CHANNEL_FAILED)
+            .setSmallIcon(android.R.drawable.stat_notify_error)
+            .setContentTitle("Could not queue files")
+            .setContentText(cleanReason)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(cleanReason))
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setContentIntent(openQueueIntent)
+            .build()
+        safeNotify(context, NOTIFICATION_ID_ENQUEUE_ERROR, notification)
     }
 
     fun formatBytes(bytes: Long): String {
