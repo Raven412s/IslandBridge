@@ -10,6 +10,11 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class PairStoreTest {
 
@@ -98,5 +103,103 @@ class PairStoreTest {
 
         store.batteryExemptionPrompted = true
         assertTrue(store.batteryExemptionPrompted)
+    }
+
+    @Test
+    fun concurrentUpdateEdgeRecordHostAndSaveGetRemainConsistent() {
+        val store = PairStore(InMemoryStorage(), FakeCipher())
+        val fp = "cd".repeat(32)
+        val recordA = PairingRecord(
+            deviceId = "dev-A",
+            token = "tok-A",
+            assignedEdge = DeviceEdge.LEFT,
+            laptopName = "LAPTOP-A",
+            port = 47821,
+            hostCandidates = listOf("192.168.1.1"),
+            certFingerprintSha256 = fp,
+        )
+        val recordB = recordA.copy(deviceId = "dev-B", token = "tok-B", assignedEdge = DeviceEdge.TOP)
+
+        // Part 1: concurrent savePairing + getPairing must never observe torn deviceId/token pairs.
+        store.savePairing(recordA)
+        val writerDone = AtomicBoolean(false)
+        val failure = AtomicReference<Throwable?>(null)
+        val pool1 = Executors.newFixedThreadPool(2)
+        try {
+            val startGate = CountDownLatch(1)
+            val writer = pool1.submit {
+                try {
+                    startGate.await()
+                    repeat(500) { i ->
+                        store.savePairing(if (i % 2 == 0) recordA else recordB)
+                    }
+                } catch (t: Throwable) {
+                    failure.compareAndSet(null, t)
+                } finally {
+                    writerDone.set(true)
+                }
+            }
+            val reader = pool1.submit {
+                try {
+                    startGate.await()
+                    while (!writerDone.get()) {
+                        val current = store.getPairing()
+                        if (current != null) {
+                            val validA = current.deviceId == "dev-A" && current.token == "tok-A"
+                            val validB = current.deviceId == "dev-B" && current.token == "tok-B"
+                            if (!validA && !validB) {
+                                error("Observed torn pairing record: deviceId=${current.deviceId}, token=${current.token}")
+                            }
+                        }
+                    }
+                } catch (t: Throwable) {
+                    failure.compareAndSet(null, t)
+                }
+            }
+            startGate.countDown()
+            writer.get(10, TimeUnit.SECONDS)
+            reader.get(10, TimeUnit.SECONDS)
+            assertNull("Unexpected concurrency error: ${failure.get()}", failure.get())
+        } finally {
+            pool1.shutdownNow()
+        }
+
+        // Part 2: concurrent updateAssignedEdge + recordSuccessfulHost must not lose updates.
+        store.savePairing(recordA)
+        val pool2 = Executors.newFixedThreadPool(2)
+        try {
+            val startGate = CountDownLatch(1)
+            val edgeUpdater = pool2.submit {
+                try {
+                    startGate.await()
+                    repeat(200) {
+                        store.updateAssignedEdge(DeviceEdge.BOTTOM)
+                    }
+                } catch (t: Throwable) {
+                    failure.compareAndSet(null, t)
+                }
+            }
+            val hostUpdater = pool2.submit {
+                try {
+                    startGate.await()
+                    repeat(200) { i ->
+                        store.recordSuccessfulHost("10.0.0.$i")
+                    }
+                } catch (t: Throwable) {
+                    failure.compareAndSet(null, t)
+                }
+            }
+            startGate.countDown()
+            edgeUpdater.get(10, TimeUnit.SECONDS)
+            hostUpdater.get(10, TimeUnit.SECONDS)
+            assertNull("Unexpected concurrency error: ${failure.get()}", failure.get())
+
+            val finalPairing = store.getPairing()!!
+            assertEquals(DeviceEdge.BOTTOM, finalPairing.assignedEdge)
+            val expectedHosts = (0 until 200).map { "10.0.0.$it" }
+            assertTrue(finalPairing.hostCandidates.containsAll(expectedHosts))
+        } finally {
+            pool2.shutdownNow()
+        }
     }
 }

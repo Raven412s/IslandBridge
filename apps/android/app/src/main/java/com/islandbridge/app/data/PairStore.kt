@@ -94,7 +94,7 @@ class AndroidKeystoreCipher(
         return String(plaintext, Charsets.UTF_8)
     }
 
-    private fun getOrCreateKey(): SecretKey {
+    private fun getOrCreateKey(): SecretKey = synchronized(keyLock) {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val existing = keyStore.getKey(keyAlias, null) as? SecretKey
         if (existing != null) {
@@ -118,6 +118,7 @@ class AndroidKeystoreCipher(
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_TAG_BITS = 128
+        private val keyLock = Any()
     }
 }
 
@@ -145,6 +146,8 @@ class PairStore(
     private val storage: KeyValueStorage,
     private val cipher: SecretCipher,
 ) {
+    private val lock = Any()
+
     constructor(context: Context) : this(
         storage = SharedPreferencesStorage(
             context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
@@ -185,11 +188,14 @@ class PairStore(
             hostCandidates = cleanHosts,
             certFingerprintSha256 = normalizedFp,
         )
-        storage.putString(KEY_TOKEN_ENC, cipher.encrypt(record.token))
-        storage.putString(KEY_PAIRING_META, json.encodeToString(metadata))
+        val encodedMeta = json.encodeToString(metadata)
+        synchronized(lock) {
+            storage.putString(KEY_TOKEN_ENC, cipher.encrypt(record.token))
+            storage.putString(KEY_PAIRING_META, encodedMeta)
+        }
     }
 
-    fun getPairing(): PairingRecord? {
+    fun getPairing(): PairingRecord? = synchronized(lock) {
         val rawMeta = storage.getString(KEY_PAIRING_META) ?: return null
         val encToken = storage.getString(KEY_TOKEN_ENC) ?: return null
         return try {
@@ -209,7 +215,7 @@ class PairStore(
         }
     }
 
-    fun updateAssignedEdge(edge: DeviceEdge) {
+    fun updateAssignedEdge(edge: DeviceEdge) = synchronized(lock) {
         val rawMeta = storage.getString(KEY_PAIRING_META) ?: return
         val meta = try {
             json.decodeFromString<PairingMetadataDto>(rawMeta)
@@ -222,25 +228,27 @@ class PairStore(
     fun recordSuccessfulHost(host: String) {
         val cleanHost = host.trim()
         if (cleanHost.isEmpty()) return
-        val rawMeta = storage.getString(KEY_PAIRING_META) ?: return
-        val meta = try {
-            json.decodeFromString<PairingMetadataDto>(rawMeta)
-        } catch (_: Exception) {
-            return
-        }
-        val promoted = buildList {
-            add(cleanHost)
-            for (existing in meta.hostCandidates) {
-                val trimmed = existing.trim()
-                if (trimmed.isNotEmpty() && trimmed != cleanHost) {
-                    add(trimmed)
+        synchronized(lock) {
+            val rawMeta = storage.getString(KEY_PAIRING_META) ?: return
+            val meta = try {
+                json.decodeFromString<PairingMetadataDto>(rawMeta)
+            } catch (_: Exception) {
+                return
+            }
+            val promoted = buildList {
+                add(cleanHost)
+                for (existing in meta.hostCandidates) {
+                    val trimmed = existing.trim()
+                    if (trimmed.isNotEmpty() && trimmed != cleanHost) {
+                        add(trimmed)
+                    }
                 }
             }
+            storage.putString(KEY_PAIRING_META, json.encodeToString(meta.copy(hostCandidates = promoted)))
         }
-        storage.putString(KEY_PAIRING_META, json.encodeToString(meta.copy(hostCandidates = promoted)))
     }
 
-    fun clear() {
+    fun clear() = synchronized(lock) {
         storage.remove(KEY_PAIRING_META)
         storage.remove(KEY_TOKEN_ENC)
     }
