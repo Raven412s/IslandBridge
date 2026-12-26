@@ -57,6 +57,7 @@ export function DevicesSettingsTab({
 }: DevicesSettingsTabProps) {
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(devices[0]?.id ?? null);
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [copiedFp, setCopiedFp] = useState(false);
   const [copiedFirewall, setCopiedFirewall] = useState(false);
 
   useEffect(() => {
@@ -71,12 +72,15 @@ export function DevicesSettingsTab({
 
   const selectedDevice = devices.find((d) => d.id === selectedDeviceId) ?? null;
 
-  const handleCopy = (text: string, which: 'url' | 'fw'): void => {
+  const handleCopy = (text: string, which: 'url' | 'fp' | 'fw'): void => {
     void copyToClipboard(text).then((ok) => {
       if (!ok) return;
       if (which === 'url') {
         setCopiedUrl(true);
         window.setTimeout(() => setCopiedUrl(false), 1500);
+      } else if (which === 'fp') {
+        setCopiedFp(true);
+        window.setTimeout(() => setCopiedFp(false), 1500);
       } else {
         setCopiedFirewall(true);
         window.setTimeout(() => setCopiedFirewall(false), 1500);
@@ -167,6 +171,22 @@ export function DevicesSettingsTab({
               <span className="ib-subtle">
                 LAN: {pairing.hostCandidates.join(', ')}:{pairing.port}
               </span>
+            )}
+
+            {pairing?.certFingerprintSha256 && (
+              <div className="ib-code-box">
+                <code title={pairing.certFingerprintSha256}>
+                  SHA-256: {pairing.certFingerprintSha256}
+                </code>
+                <button
+                  type="button"
+                  className="ib-btn ib-btn--sm"
+                  onClick={() => handleCopy(pairing.certFingerprintSha256, 'fp')}
+                >
+                  {copiedFp ? <IconCheck size={11} /> : <IconCopy size={11} />}
+                  {copiedFp ? 'Copied' : 'Copy'}
+                </button>
+              </div>
             )}
           </div>
         </div>
