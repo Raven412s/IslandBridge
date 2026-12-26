@@ -4,9 +4,10 @@ import fs from 'node:fs/promises';
 import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
+import tls from 'node:tls';
 import vm from 'node:vm';
 import { PROTOCOL_VERSION } from '@islandbridge/shared';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import { ConfigStore } from '../src/main/config-store';
 import { DiscoveryService } from '../src/main/discovery';
@@ -588,6 +589,167 @@ describe('LanServer & DiscoveryService', () => {
     const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(res.body);
     expect(scriptMatch).not.toBeNull();
     expect(() => new vm.Script(scriptMatch![1]!, { filename: 'send-page.js' })).not.toThrow();
+
+    // Verify waitForAcceptance terminates polling and rejects on 401/403/404/409 and missing auth.
+    const waitMatch = /function waitForAcceptance[\s\S]*?\n  \}\n\n  async function runTransfer/.exec(
+      scriptMatch![1]!,
+    );
+    expect(waitMatch).not.toBeNull();
+    const waitFnSource = waitMatch![0].replace(/\n\n  async function runTransfer$/, '');
+
+    for (const status of [401, 403, 404, 409]) {
+      let intervalCb: (() => Promise<void>) | null = null;
+      const clearIntervalSpy = vi.fn();
+      const closeWsSpy = vi.fn();
+
+      const sandbox = {
+        aborted: false,
+        auth: { token: 'tok' } as { token: string } | null,
+        activeWs: null,
+        location: { protocol: 'https:', host: '127.0.0.1:47821' },
+        WebSocket: class {
+          onmessage: unknown = null;
+        },
+        closeWs: closeWsSpy,
+        setInterval: (cb: () => Promise<void>) => {
+          intervalCb = cb;
+          return 123;
+        },
+        clearInterval: clearIntervalSpy,
+        apiFetch: async () => {
+          if (status === 401) {
+            sandbox.auth = null;
+            throw new Error('Unauthorized — please pair again.');
+          }
+          return {
+            ok: false,
+            status,
+            json: async () => ({ error: `Terminal ${status}` }),
+          };
+        },
+        parseError: async (r: { json: () => Promise<{ error: string }> }) => (await r.json()).error,
+      };
+
+      const waitForAcceptance = vm.runInNewContext(
+        `${waitFnSource}\nwaitForAcceptance;`,
+        sandbox,
+      ) as (tid: string, payload: unknown) => Promise<unknown>;
+
+      const promise = waitForAcceptance('tx-1', {});
+      expect(intervalCb).not.toBeNull();
+      await intervalCb!();
+      await expect(promise).rejects.toThrow(
+        status === 401 ? 'Unauthorized — please pair again.' : `Terminal ${status}`,
+      );
+      expect(clearIntervalSpy).toHaveBeenCalledWith(123);
+      expect(closeWsSpy).toHaveBeenCalled();
+    }
+  });
+
+  it('prevents concurrent POST /api/pair TOCTOU bypass once 5 failed attempts lock out an IP', async () => {
+    const validPin = configStore.getPairingPin();
+    const getPinSpy = vi.spyOn(configStore, 'getPairingPin');
+
+    const totalRequests = 10;
+    const pending: Array<{
+      req: ReturnType<typeof https.request>;
+      secondHalf: Buffer;
+      result: Promise<HttpResult>;
+    }> = [];
+
+    for (let i = 0; i < totalRequests; i += 1) {
+      const fullBody = Buffer.from(
+        JSON.stringify({
+          pin: makeWrongPin(validPin, i + 1),
+          deviceName: `Race ${i}`,
+          deviceType: 'phone',
+        }),
+        'utf8',
+      );
+      const splitAt = Math.floor(fullBody.length / 2);
+      const firstHalf = fullBody.subarray(0, splitAt);
+      const secondHalf = fullBody.subarray(splitAt);
+
+      let resolveRes!: (value: HttpResult) => void;
+      let rejectRes!: (reason: unknown) => void;
+      const result = new Promise<HttpResult>((resolve, reject) => {
+        resolveRes = resolve;
+        rejectRes = reject;
+      });
+
+      const req = https.request(
+        {
+          hostname: '127.0.0.1',
+          port,
+          method: 'POST',
+          path: '/api/pair',
+          ca: tlsIdentity.certPem,
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': fullBody.length,
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk: Buffer) => chunks.push(chunk));
+          res.on('end', () => {
+            resolveRes({
+              statusCode: res.statusCode ?? 0,
+              headers: res.headers as Record<string, string | string[] | undefined>,
+              body: Buffer.concat(chunks).toString('utf8'),
+            });
+          });
+        },
+      );
+      req.on('error', rejectRes);
+      req.write(firstHalf);
+      pending.push({ req, secondHalf, result });
+    }
+
+    // Allow all 10 handlers to pass the pre-body check and suspend in readJsonBody.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    for (const item of pending) {
+      item.req.write(item.secondHalf);
+      item.req.end();
+    }
+
+    const results = await Promise.all(pending.map((item) => item.result));
+    const statuses = results.map((r) => r.statusCode);
+    expect(statuses.filter((s) => s === 401)).toHaveLength(5);
+    expect(statuses.filter((s) => s === 429)).toHaveLength(totalRequests - 5);
+    expect(getPinSpy).toHaveBeenCalledTimes(5);
+  });
+
+  it('flushes complete HTTP/1.1 401 Unauthorized response on unauthenticated WSS /ws upgrade', async () => {
+    const rawResponse = await new Promise<string>((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      const socket = tls.connect(
+        {
+          host: '127.0.0.1',
+          port,
+          ca: tlsIdentity.certPem,
+        },
+        () => {
+          socket.write(
+            `GET /ws HTTP/1.1\r\n` +
+              `Host: 127.0.0.1:${port}\r\n` +
+              `Upgrade: websocket\r\n` +
+              `Connection: Upgrade\r\n` +
+              `Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n` +
+              `Sec-WebSocket-Version: 13\r\n\r\n`,
+          );
+        },
+      );
+      socket.on('data', (chunk: Buffer) => chunks.push(chunk));
+      socket.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      socket.on('error', reject);
+    });
+
+    expect(rawResponse).toContain('HTTP/1.1 401 Unauthorized');
+    expect(rawResponse).toContain('WWW-Authenticate: Bearer');
+    const bodyPart = rawResponse.split('\r\n\r\n')[1] ?? '';
+    expect(JSON.parse(bodyPart)).toEqual({ error: 'Unauthorized' });
   });
 
   it('delivers broadcasted transfer events to authenticated WSS /ws clients', async () => {

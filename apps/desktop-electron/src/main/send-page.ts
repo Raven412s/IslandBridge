@@ -580,8 +580,8 @@ export function renderSendPageHtml(): string {
       } catch (_) {}
 
       pollTimer = setInterval(async function () {
-        if (aborted) {
-          finish(reject, new Error('Cancelled'));
+        if (aborted || !auth) {
+          finish(reject, new Error(!auth ? 'Unauthorized — please pair again.' : 'Cancelled'));
           return;
         }
         try {
@@ -590,6 +590,10 @@ export function renderSendPageHtml(): string {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(offerPayload),
           });
+          if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 409) {
+            finish(reject, new Error(await parseError(res)));
+            return;
+          }
           if (!res.ok) return;
           var data = await res.json();
           if (data.status === 'ACCEPTED') {
@@ -597,7 +601,11 @@ export function renderSendPageHtml(): string {
           } else if (data.status === 'REJECTED') {
             finish(reject, new Error(data.error || 'Transfer rejected'));
           }
-        } catch (_) {}
+        } catch (err) {
+          if (!auth) {
+            finish(reject, err instanceof Error ? err : new Error('Unauthorized — please pair again.'));
+          }
+        }
       }, 2500);
     });
   }

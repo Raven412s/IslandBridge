@@ -232,16 +232,24 @@ function rejectUpgrade(socket: Duplex, statusCode: number, message: string): voi
   const body = JSON.stringify({ error: message });
   const statusText = statusCode === 401 ? 'Unauthorized' : statusCode === 404 ? 'Not Found' : 'Bad Request';
   const authHeader = statusCode === 401 ? 'WWW-Authenticate: Bearer\r\n' : '';
-  socket.write(
+  const payload =
     `HTTP/1.1 ${statusCode} ${statusText}\r\n` +
-      `Connection: close\r\n` +
-      `Content-Type: application/json; charset=utf-8\r\n` +
-      `X-Content-Type-Options: nosniff\r\n` +
-      authHeader +
-      `Content-Length: ${Buffer.byteLength(body, 'utf8')}\r\n\r\n` +
-      body,
-  );
-  socket.destroy();
+    `Connection: close\r\n` +
+    `Content-Type: application/json; charset=utf-8\r\n` +
+    `X-Content-Type-Options: nosniff\r\n` +
+    authHeader +
+    `Content-Length: ${Buffer.byteLength(body, 'utf8')}\r\n\r\n` +
+    body;
+  const destroyTimer = setTimeout(() => {
+    if (!socket.destroyed) {
+      socket.destroy();
+    }
+  }, 500);
+  destroyTimer.unref();
+  socket.once('close', () => {
+    clearTimeout(destroyTimer);
+  });
+  socket.end(payload);
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
@@ -743,32 +751,51 @@ export class LanServer {
     }
   }
 
+  private getPairRetryAfterSeconds(ip: string, now: number): number | null {
+    const existing = this.pairAttempts.get(ip);
+    if (existing !== undefined && existing.lockedUntil > now) {
+      return Math.max(1, Math.ceil((existing.lockedUntil - now) / 1000));
+    }
+    if (existing !== undefined && existing.lockedUntil > 0 && existing.lockedUntil <= now) {
+      this.pairAttempts.delete(ip);
+    }
+    return null;
+  }
+
   private async handlePair(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const ip = normalizeRemoteIp(req.socket.remoteAddress);
-    const now = Date.now();
-    const existing = this.pairAttempts.get(ip);
+    const initialRetryAfter = this.getPairRetryAfterSeconds(ip, Date.now());
 
-    if (existing !== undefined && existing.lockedUntil > now) {
-      const retryAfterSec = Math.max(1, Math.ceil((existing.lockedUntil - now) / 1000));
+    if (initialRetryAfter !== null) {
       await sendJson(
         req,
         res,
         429,
         { error: 'Too many failed pairing attempts. Please try again later.' },
-        { 'Retry-After': String(retryAfterSec) },
+        { 'Retry-After': String(initialRetryAfter) },
         true,
       );
       return;
-    }
-
-    if (existing !== undefined && existing.lockedUntil > 0 && existing.lockedUntil <= now) {
-      this.pairAttempts.delete(ip);
     }
 
     const rawBody = await readJsonBody(req);
     const parsed = PairRequestSchema.safeParse(rawBody);
     if (!parsed.success) {
       throw new HttpError(400, formatZodError(parsed.error));
+    }
+
+    const now = Date.now();
+    const lockedRetryAfter = this.getPairRetryAfterSeconds(ip, now);
+    if (lockedRetryAfter !== null) {
+      await sendJson(
+        req,
+        res,
+        429,
+        { error: 'Too many failed pairing attempts. Please try again later.' },
+        { 'Retry-After': String(lockedRetryAfter) },
+        true,
+      );
+      return;
     }
 
     if (!pinsEqual(parsed.data.pin, this.configStore.getPairingPin())) {
