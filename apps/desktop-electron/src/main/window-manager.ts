@@ -1,4 +1,6 @@
-import { execFile } from 'node:child_process';
+import { type ChildProcess, spawn } from 'node:child_process';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import type { DisplayInfo, InteractiveRect } from '@islandbridge/shared';
 import type { BrowserWindow, Screen } from 'electron';
 
@@ -7,30 +9,102 @@ export const ISLAND_WINDOW_HEIGHT = 560;
 
 const HIT_TEST_POLL_MS = 32;
 const FULLSCREEN_POLL_MS = 2000;
+const MAX_FULLSCREEN_HELPER_RESTARTS = 3;
 
-const FULLSCREEN_CHECK_PS = [
+export const FULLSCREEN_CHECK_PS = [
   'Add-Type -TypeDefinition @"',
   'using System;',
+  'using System.Text;',
   'using System.Runtime.InteropServices;',
   'public static class WinFsCheck {',
   '  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }',
+  '  [StructLayout(LayoutKind.Sequential)] public struct MONITORINFO { public uint cbSize; public RECT rcMonitor; public RECT rcWork; public uint dwFlags; }',
   '  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
   '  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);',
   '  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);',
-  '  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);',
+  '  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);',
+  '  [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);',
+  '  [DllImport("user32.dll")] public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);',
   '}',
   '"@ -ErrorAction Stop',
-  '$h = [WinFsCheck]::GetForegroundWindow()',
-  'if ($h -eq [IntPtr]::Zero) { "0"; exit 0 }',
-  '[uint32]$fgPid = 0',
-  '[void][WinFsCheck]::GetWindowThreadProcessId($h, [ref]$fgPid)',
-  'if ($fgPid -eq $env:ISLAND_SELF_PID) { "0"; exit 0 }',
-  '$r = New-Object WinFsCheck+RECT',
-  'if (-not [WinFsCheck]::GetWindowRect($h, [ref]$r)) { "0"; exit 0 }',
-  '$sw = [WinFsCheck]::GetSystemMetrics(0)',
-  '$sh = [WinFsCheck]::GetSystemMetrics(1)',
-  'if ($r.Left -le 0 -and $r.Top -le 0 -and $r.Right -ge $sw -and $r.Bottom -ge $sh) { "1" } else { "0" }',
+  '[uint32]$selfPid = 0',
+  '[void][uint32]::TryParse($env:ISLAND_SELF_PID, [ref]$selfPid)',
+  '$classBuf = New-Object System.Text.StringBuilder 256',
+  'while ($true) {',
+  '  $line = [Console]::In.ReadLine()',
+  '  if ($null -eq $line -or $line -eq "quit") { break }',
+  '  if ($line -ne "check") { continue }',
+  '  $h = [WinFsCheck]::GetForegroundWindow()',
+  '  if ($h -eq [IntPtr]::Zero) { [Console]::Out.WriteLine("0"); [Console]::Out.Flush(); continue }',
+  '  [uint32]$fgPid = 0',
+  '  [void][WinFsCheck]::GetWindowThreadProcessId($h, [ref]$fgPid)',
+  '  if ($selfPid -ne 0 -and $fgPid -eq $selfPid) { [Console]::Out.WriteLine("0"); [Console]::Out.Flush(); continue }',
+  '  $classBuf.Clear() | Out-Null',
+  '  $clsLen = [WinFsCheck]::GetClassName($h, $classBuf, $classBuf.Capacity)',
+  '  $cls = if ($clsLen -gt 0) { $classBuf.ToString() } else { "" }',
+  '  if ($cls -ieq "Progman" -or $cls -ieq "WorkerW") { [Console]::Out.WriteLine("0"); [Console]::Out.Flush(); continue }',
+  '  $mon = [WinFsCheck]::MonitorFromWindow($h, 2)',
+  '  if ($mon -eq [IntPtr]::Zero) { [Console]::Out.WriteLine("0"); [Console]::Out.Flush(); continue }',
+  '  $mi = New-Object WinFsCheck+MONITORINFO',
+  '  $mi.cbSize = [uint32][System.Runtime.InteropServices.Marshal]::SizeOf($mi)',
+  '  if (-not [WinFsCheck]::GetMonitorInfo($mon, [ref]$mi)) { [Console]::Out.WriteLine("0"); [Console]::Out.Flush(); continue }',
+  '  $r = New-Object WinFsCheck+RECT',
+  '  if (-not [WinFsCheck]::GetWindowRect($h, [ref]$r)) { [Console]::Out.WriteLine("0"); [Console]::Out.Flush(); continue }',
+  '  $m = $mi.rcMonitor',
+  '  if ($r.Left -le $m.Left -and $r.Top -le $m.Top -and $r.Right -ge $m.Right -and $r.Bottom -ge $m.Bottom) { [Console]::Out.WriteLine("1") } else { [Console]::Out.WriteLine("0") }',
+  '  [Console]::Out.Flush()',
+  '}',
 ].join('\n');
+
+/**
+ * Validates navigation targets strictly against the dev server origin (exact match)
+ * or the bundled local renderer HTML file (ignoring query and hash fragments).
+ */
+export function isAllowedNavigationUrl(
+  targetUrl: string,
+  options: { rendererUrl?: string; rendererHtmlPath: string },
+): boolean {
+  if (typeof targetUrl !== 'string' || targetUrl.length === 0) {
+    return false;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(targetUrl);
+  } catch {
+    return false;
+  }
+
+  if (options.rendererUrl) {
+    try {
+      const devUrl = new URL(options.rendererUrl);
+      if (devUrl.origin !== 'null' && parsed.origin === devUrl.origin) {
+        return true;
+      }
+    } catch {
+      // Ignore malformed rendererUrl and fall through to file check.
+    }
+  }
+
+  if (parsed.protocol === 'file:') {
+    try {
+      const expectedFileUrl = pathToFileURL(path.resolve(options.rendererHtmlPath));
+      const normalizedTarget = new URL(parsed.href);
+      normalizedTarget.hash = '';
+      normalizedTarget.search = '';
+      expectedFileUrl.hash = '';
+      expectedFileUrl.search = '';
+      if (process.platform === 'win32') {
+        return normalizedTarget.href.toLowerCase() === expectedFileUrl.href.toLowerCase();
+      }
+      return normalizedTarget.href === expectedFileUrl.href;
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
+}
 
 /**
  * Pure hit-test helper checking whether a window-local point lies within any
@@ -89,7 +163,10 @@ export class IslandWindowManager {
   private ignoringMouse = true;
   private hitTestTimer: ReturnType<typeof setInterval> | null = null;
   private fullscreenTimer: ReturnType<typeof setInterval> | null = null;
+  private fullscreenProc: ChildProcess | null = null;
+  private fullscreenStdoutBuffer = '';
   private fullscreenCheckInFlight = false;
+  private fullscreenHelperRestarts = 0;
   private manuallyVisible = true;
   private fullscreenHideEnabled = false;
   private fullscreenHidePaused = false;
@@ -156,13 +233,12 @@ export class IslandWindowManager {
     });
 
     win.webContents.on('will-navigate', (event, targetUrl) => {
-      const allowedDevOrigin = this.options.rendererUrl
-        ? new URL(this.options.rendererUrl).origin
-        : null;
-      const isAllowedDev =
-        allowedDevOrigin !== null && targetUrl.startsWith(allowedDevOrigin);
-      const isLocalFile = targetUrl.startsWith('file://');
-      if (!isAllowedDev && !isLocalFile) {
+      if (
+        !isAllowedNavigationUrl(targetUrl, {
+          rendererUrl: this.options.rendererUrl,
+          rendererHtmlPath: this.options.rendererHtmlPath,
+        })
+      ) {
         event.preventDefault();
       }
     });
@@ -419,6 +495,8 @@ export class IslandWindowManager {
       this.manuallyVisible;
 
     if (shouldPoll && this.fullscreenTimer === null) {
+      this.ensureFullscreenHelper();
+      this.checkFullscreenWindow();
       this.fullscreenTimer = setInterval(() => {
         this.checkFullscreenWindow();
       }, FULLSCREEN_POLL_MS);
@@ -432,6 +510,123 @@ export class IslandWindowManager {
     if (this.fullscreenTimer !== null) {
       clearInterval(this.fullscreenTimer);
       this.fullscreenTimer = null;
+    }
+    this.stopFullscreenHelper();
+  }
+
+  private ensureFullscreenHelper(): ChildProcess | null {
+    if (this.fullscreenProc !== null) {
+      return this.fullscreenProc;
+    }
+    if (this.disposed || this.fullscreenHelperRestarts >= MAX_FULLSCREEN_HELPER_RESTARTS) {
+      return null;
+    }
+
+    let proc: ChildProcess;
+    try {
+      proc = spawn(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', FULLSCREEN_CHECK_PS],
+        {
+          stdio: ['pipe', 'pipe', 'ignore'],
+          windowsHide: true,
+          env: { ...process.env, ISLAND_SELF_PID: String(process.pid) },
+        },
+      );
+    } catch {
+      this.fullscreenHelperRestarts += 1;
+      return null;
+    }
+
+    this.fullscreenProc = proc;
+    this.fullscreenStdoutBuffer = '';
+    this.fullscreenCheckInFlight = false;
+
+    proc.stdin?.on('error', () => {
+      // Ignore EPIPE when helper exits concurrently.
+    });
+
+    proc.stdout?.on('data', (chunk: Buffer | string) => {
+      if (this.fullscreenProc !== proc) {
+        return;
+      }
+      this.fullscreenStdoutBuffer += chunk.toString();
+      let newlineIdx = this.fullscreenStdoutBuffer.indexOf('\n');
+      while (newlineIdx !== -1) {
+        const line = this.fullscreenStdoutBuffer.slice(0, newlineIdx).trim();
+        this.fullscreenStdoutBuffer = this.fullscreenStdoutBuffer.slice(newlineIdx + 1);
+        if (line === '0' || line === '1') {
+          this.fullscreenCheckInFlight = false;
+          this.applyFullscreenResult(line === '1');
+        }
+        newlineIdx = this.fullscreenStdoutBuffer.indexOf('\n');
+      }
+    });
+
+    proc.stdout?.on('error', () => {
+      // Exit handler cleans up helper state.
+    });
+
+    const onClose = (): void => {
+      if (this.fullscreenProc === proc) {
+        this.fullscreenProc = null;
+        this.fullscreenStdoutBuffer = '';
+        this.fullscreenCheckInFlight = false;
+        if (!this.disposed && this.fullscreenHideEnabled && !this.fullscreenHidePaused) {
+          this.fullscreenHelperRestarts += 1;
+        }
+      }
+    };
+    proc.once('error', onClose);
+    proc.once('exit', onClose);
+
+    return proc;
+  }
+
+  private stopFullscreenHelper(): void {
+    const proc = this.fullscreenProc;
+    this.fullscreenProc = null;
+    this.fullscreenStdoutBuffer = '';
+    this.fullscreenCheckInFlight = false;
+    this.fullscreenHelperRestarts = 0;
+
+    if (proc === null) {
+      return;
+    }
+    try {
+      if (proc.stdin && !proc.stdin.destroyed && proc.stdin.writable) {
+        proc.stdin.write('quit\n');
+        proc.stdin.end();
+      }
+    } catch {
+      // Ignore broken pipe during shutdown.
+    }
+    try {
+      proc.kill();
+    } catch {
+      // Process already exited.
+    }
+  }
+
+  private applyFullscreenResult(isFullscreen: boolean): void {
+    if (
+      this.disposed ||
+      !this.fullscreenHideEnabled ||
+      this.fullscreenHidePaused ||
+      !this.manuallyVisible
+    ) {
+      return;
+    }
+    const win = this.getWindow();
+    if (!win) {
+      return;
+    }
+    if (isFullscreen && !this.hiddenForFullscreen) {
+      this.hiddenForFullscreen = true;
+      win.hide();
+      this.options.onVisibilityChange?.(false);
+    } else if (!isFullscreen && this.hiddenForFullscreen) {
+      this.restoreFromFullscreenHide();
     }
   }
 
@@ -452,39 +647,15 @@ export class IslandWindowManager {
     if (this.fullscreenCheckInFlight || this.disposed) {
       return;
     }
+    const proc = this.ensureFullscreenHelper();
+    if (!proc || !proc.stdin || proc.stdin.destroyed || !proc.stdin.writable) {
+      return;
+    }
     this.fullscreenCheckInFlight = true;
-    execFile(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', FULLSCREEN_CHECK_PS],
-      {
-        windowsHide: true,
-        timeout: 1500,
-        env: { ...process.env, ISLAND_SELF_PID: String(process.pid) },
-      },
-      (error, stdout) => {
-        this.fullscreenCheckInFlight = false;
-        if (
-          error ||
-          this.disposed ||
-          !this.fullscreenHideEnabled ||
-          this.fullscreenHidePaused ||
-          !this.manuallyVisible
-        ) {
-          return;
-        }
-        const isFullscreen = stdout.trim() === '1';
-        const win = this.getWindow();
-        if (!win) {
-          return;
-        }
-        if (isFullscreen && !this.hiddenForFullscreen) {
-          this.hiddenForFullscreen = true;
-          win.hide();
-          this.options.onVisibilityChange?.(false);
-        } else if (!isFullscreen && this.hiddenForFullscreen) {
-          this.restoreFromFullscreenHide();
-        }
-      },
-    );
+    try {
+      proc.stdin.write('check\n');
+    } catch {
+      this.fullscreenCheckInFlight = false;
+    }
   }
 }

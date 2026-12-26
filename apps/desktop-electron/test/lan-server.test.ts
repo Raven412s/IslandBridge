@@ -429,8 +429,14 @@ describe('LanServer & DiscoveryService', () => {
       }),
     });
     expect(completeRes.statusCode).toBe(200);
-    const completed = JSON.parse(completeRes.body) as { status: string };
+    const completed = JSON.parse(completeRes.body) as {
+      status: string;
+      destDir?: string;
+      files: Array<{ finalPath?: string }>;
+    };
     expect(completed.status).toBe('COMPLETED');
+    expect(completed.destDir).toBeUndefined();
+    expect(completed.files[0]?.finalPath).toBeUndefined();
 
     const saved = await fs.readFile(path.join(destDir, 'docs', 'hello.txt'));
     expect(saved.equals(fullContent)).toBe(true);

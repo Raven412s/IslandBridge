@@ -1,10 +1,16 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import type { InteractiveRect } from '@islandbridge/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { startCopySafeDragOut } from '../src/main/drag-out';
-import { isPointInInteractiveRects } from '../src/main/window-manager';
+import {
+  FULLSCREEN_CHECK_PS,
+  isAllowedNavigationUrl,
+  isPointInInteractiveRects,
+} from '../src/main/window-manager';
 
 const tempDirs: string[] = [];
 
@@ -143,5 +149,78 @@ describe('startCopySafeDragOut', () => {
       () => true,
     );
     expect(result).toEqual({ ok: false, error: 'unexpected failure' });
+  });
+});
+
+describe('isAllowedNavigationUrl', () => {
+  const rendererHtmlPath = path.resolve('apps/desktop-electron/out/renderer/index.html');
+  const expectedFileHref = pathToFileURL(rendererHtmlPath).href;
+
+  it('allows exact dev origin and rejects lookalike/different-port/scheme origins', () => {
+    const opts = { rendererUrl: 'http://localhost:5173', rendererHtmlPath };
+    expect(isAllowedNavigationUrl('http://localhost:5173', opts)).toBe(true);
+    expect(isAllowedNavigationUrl('http://localhost:5173/panel?tab=notes#top', opts)).toBe(true);
+
+    expect(isAllowedNavigationUrl('http://localhost:5173.evil.com', opts)).toBe(false);
+    expect(isAllowedNavigationUrl('http://localhost:51730', opts)).toBe(false);
+    expect(isAllowedNavigationUrl('https://localhost:5173', opts)).toBe(false);
+    expect(isAllowedNavigationUrl('http://127.0.0.1:5173', opts)).toBe(false);
+    expect(isAllowedNavigationUrl('https://evil.example/page', opts)).toBe(false);
+  });
+
+  it('allows exact bundled rendererHtmlPath (ignoring hash/query) and blocks arbitrary file URLs', () => {
+    const opts = { rendererHtmlPath };
+    expect(isAllowedNavigationUrl(expectedFileHref, opts)).toBe(true);
+    expect(isAllowedNavigationUrl(`${expectedFileHref}#notes`, opts)).toBe(true);
+    expect(isAllowedNavigationUrl(`${expectedFileHref}?view=compact`, opts)).toBe(true);
+
+    expect(isAllowedNavigationUrl('file:///C:/evil.html', opts)).toBe(false);
+    expect(isAllowedNavigationUrl(`${expectedFileHref}.evil.html`, opts)).toBe(false);
+    expect(
+      isAllowedNavigationUrl(pathToFileURL(path.resolve('other.html')).href, opts),
+    ).toBe(false);
+  });
+
+  it('rejects empty, malformed, and opaque URLs', () => {
+    const opts = { rendererUrl: 'http://localhost:5173', rendererHtmlPath };
+    expect(isAllowedNavigationUrl('', opts)).toBe(false);
+    expect(isAllowedNavigationUrl('not a valid url', opts)).toBe(false);
+    expect(isAllowedNavigationUrl('javascript:alert(1)', opts)).toBe(false);
+    expect(
+      isAllowedNavigationUrl('file:///C:/evil.html', {
+        rendererUrl: 'data:text/html,hi',
+        rendererHtmlPath,
+      }),
+    ).toBe(false);
+  });
+});
+
+describe('FULLSCREEN_CHECK_PS', () => {
+  it('excludes Progman/WorkerW shell classes, checks monitor bounds, and parses cleanly in PowerShell 5.1', async () => {
+    expect(FULLSCREEN_CHECK_PS).toContain('Progman');
+    expect(FULLSCREEN_CHECK_PS).toContain('WorkerW');
+    expect(FULLSCREEN_CHECK_PS).toContain('MonitorFromWindow');
+    expect(FULLSCREEN_CHECK_PS).toContain('GetMonitorInfo');
+
+    if (process.platform === 'win32') {
+      const dir = await makeTempDir();
+      const psFile = path.join(dir, 'fs-check.ps1');
+      await fs.writeFile(psFile, FULLSCREEN_CHECK_PS, 'utf8');
+      const output = execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          '$tokens = $null; $errs = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($env:FS_SCRIPT, [ref]$tokens, [ref]$errs); if ($errs.Count -gt 0) { $errs | ForEach-Object { $_.Message }; exit 1 }; "OK"',
+        ],
+        {
+          encoding: 'utf8',
+          windowsHide: true,
+          env: { ...process.env, FS_SCRIPT: psFile },
+        },
+      );
+      expect(output.trim()).toBe('OK');
+    }
   });
 });

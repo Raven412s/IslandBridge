@@ -1,6 +1,6 @@
 import type { TransferEvent, TransferRecord } from '@islandbridge/shared';
 
-function stripTransferForLan(record: TransferRecord): Record<string, unknown> {
+export function stripTransferForLan(record: TransferRecord): Record<string, unknown> {
   const { destDir: _destDir, files, ...rest } = record;
   return {
     ...rest,

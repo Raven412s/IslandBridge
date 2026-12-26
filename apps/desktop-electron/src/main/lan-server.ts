@@ -13,6 +13,7 @@ import {
 import type { ZodError } from 'zod';
 import { WebSocket, WebSocketServer } from 'ws';
 import type { ConfigStore } from './config-store';
+import { stripTransferForLan } from './lan-events';
 import { renderSendPageHtml } from './send-page';
 import type { TlsIdentity } from './tls-manager';
 import { TransferError, type TransferManager } from './transfer-manager';
@@ -698,7 +699,7 @@ export class LanServer {
           throw new HttpError(400, formatZodError(parsed.error));
         }
         const record = await this.transferManager.completeTransfer(transferId, parsed.data);
-        await sendJson(req, res, 200, record);
+        await sendJson(req, res, 200, stripTransferForLan(record));
         return;
       }
 
