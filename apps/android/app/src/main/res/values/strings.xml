@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">IslandBridge</string>
+    <string name="accessibility_service_label">IslandBridge Edge Drop Zone</string>
+    <string name="accessibility_service_description">Displays a compact glowing edge strip on the side opposite your laptop so you can drag photos, videos, and files directly to your PC without interfering with gesture navigation.</string>
+</resources>
