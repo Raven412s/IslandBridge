@@ -61,7 +61,8 @@ function isHardlinkFallbackError(error: unknown): boolean {
     isErrorCode(error, 'EXDEV') ||
     isErrorCode(error, 'EPERM') ||
     isErrorCode(error, 'ENOTSUP') ||
-    isErrorCode(error, 'ENOSYS')
+    isErrorCode(error, 'ENOSYS') ||
+    isErrorCode(error, 'EINVAL')
   );
 }
 
@@ -208,15 +209,26 @@ function sumBytesReceived(files: ReadonlyArray<{ bytesReceived: number }>): numb
   return total;
 }
 
-function hashFileStream(filePath: string): Promise<string> {
+function hashFileStream(
+  filePath: string,
+  onStreamCreated?: (stream: fsSync.ReadStream) => () => void,
+): Promise<string> {
   return new Promise((resolve, reject) => {
     const hash = crypto.createHash('sha256');
     const stream = fsSync.createReadStream(filePath);
+    const unregister = onStreamCreated?.(stream);
+    const cleanup = (): void => {
+      unregister?.();
+    };
     stream.on('data', (chunk) => {
       hash.update(chunk);
     });
-    stream.on('error', reject);
+    stream.on('error', (err) => {
+      cleanup();
+      reject(err);
+    });
     stream.on('end', () => {
+      cleanup();
       resolve(hash.digest('hex'));
     });
   });
@@ -256,15 +268,57 @@ async function copyFileExclusive(src: string, dest: string): Promise<'placed' | 
   }
 }
 
-async function linkOrExclusiveCopy(src: string, dest: string): Promise<'placed' | 'exists'> {
+async function pathExists(filePath: string): Promise<boolean> {
   try {
-    await fs.link(src, dest);
+    await fs.lstat(filePath);
+    return true;
+  } catch (error) {
+    if (isErrorCode(error, 'ENOENT')) {
+      return false;
+    }
+    throw error;
+  }
+}
+
+export interface LinkOrCopyOptions {
+  fileSize?: number;
+  getFreeSpaceBytes?: (dir: string) => Promise<number>;
+  linkFn?: (existingPath: string, newPath: string) => Promise<void>;
+}
+
+/**
+ * Atomically places `src` at `dest` without ever overwriting an existing file.
+ * Uses zero-copy `fs.link` first; when hardlinks are unsupported (e.g. exFAT/FAT32),
+ * verifies free space before falling back to an exclusive (`wx`) streaming copy.
+ */
+export async function linkOrExclusiveCopy(
+  src: string,
+  dest: string,
+  options?: LinkOrCopyOptions,
+): Promise<'placed' | 'exists'> {
+  const linkImpl = options?.linkFn ?? fs.link;
+  try {
+    await linkImpl(src, dest);
     return 'placed';
   } catch (error) {
     if (isErrorCode(error, 'EEXIST')) {
       return 'exists';
     }
     if (isHardlinkFallbackError(error)) {
+      if (await pathExists(dest)) {
+        return 'exists';
+      }
+      if (options?.getFreeSpaceBytes !== undefined) {
+        const requiredBytes = options.fileSize ?? (await fs.stat(src)).size;
+        const destDir = path.dirname(dest);
+        const freeBytes = await options.getFreeSpaceBytes(destDir);
+        if (freeBytes < requiredBytes) {
+          throw new TransferError(
+            507,
+            `Insufficient disk space for non-hardlink copy on filesystem without hardlink support (need ${requiredBytes} bytes, available ${freeBytes} bytes). Retry with conflict policy "replace" for a zero-copy rename.`,
+          );
+        }
+      }
       return copyFileExclusive(src, dest);
     }
     throw error;
@@ -406,6 +460,11 @@ export class TransferManager {
   private readonly transfers = new Map<string, TransferRecord>();
   private readonly fileLocks = new Map<string, Promise<void>>();
   private readonly transferWritePromises = new Map<string, Set<Promise<void>>>();
+  private readonly activeStreams = new Map<string, Set<NodeJS.ReadableStream>>();
+  private readonly activeCompletions = new Map<
+    string,
+    { promise: Promise<void>; phase: 'VERIFYING' | 'FINALIZING' }
+  >();
   private manifestChain: Promise<void> = Promise.resolve();
 
   constructor(
@@ -680,12 +739,13 @@ export class TransferManager {
       throw new TransferError(409, `Transfer cannot be accepted in state: ${record.status}`);
     }
 
-    const prevSnapshot = cloneRecord(record);
+    let prevSnapshot: TransferRecord | null = null;
     await this.saveManifest(
       () => {
         if (this.getLiveStatus(record) !== 'WAITING_DEST') {
           throw new TransferError(409, `Transfer cannot be accepted in state: ${record.status}`);
         }
+        prevSnapshot = cloneRecord(record);
         record.destDir = resolvedDestDir;
         record.conflictPolicy = conflictPolicy;
         record.totalBytes = authoritativeTotal;
@@ -696,12 +756,19 @@ export class TransferManager {
         }
       },
       () => {
-        this.transfers.set(transferId, prevSnapshot);
+        if (
+          prevSnapshot !== null &&
+          this.transfers.get(transferId) === record &&
+          this.getLiveStatus(record) === 'ACCEPTED'
+        ) {
+          this.transfers.set(transferId, prevSnapshot);
+        }
       },
     );
 
-    const emitted = cloneRecord(record);
-    this.emit({ type: 'accepted', transfer: emitted });
+    if (this.getLiveStatus(record) === 'ACCEPTED') {
+      this.emit({ type: 'accepted', transfer: cloneRecord(record) });
+    }
     return cloneRecord(record);
   }
 
@@ -752,6 +819,7 @@ export class TransferManager {
       );
 
       let handle: fs.FileHandle | null = null;
+      let unregisterStream: (() => void) | null = null;
       let currentSize = 0;
       let position = offset;
       let lastProgressEmitAt = 0;
@@ -766,9 +834,9 @@ export class TransferManager {
         }
 
         if (currentRecord.status === 'ACCEPTED' || currentFile.status === 'ACCEPTED') {
-          const prevStatus = currentRecord.status;
-          const prevFileStatus = currentFile.status;
-          const prevUpdatedAt = currentRecord.updatedAt;
+          let prevStatus: TransferStatus | null = null;
+          let prevFileStatus: TransferStatus | null = null;
+          let prevUpdatedAt: string | null = null;
           await this.saveManifest(
             () => {
               const live = this.getLiveStatus(currentRecord);
@@ -778,14 +846,27 @@ export class TransferManager {
                   `Cannot write chunk while transfer is in state: ${live}`,
                 );
               }
+              prevStatus = currentRecord.status;
+              prevFileStatus = currentFile.status;
+              prevUpdatedAt = currentRecord.updatedAt;
               currentRecord.status = 'TRANSFERRING';
               currentFile.status = 'TRANSFERRING';
               currentRecord.updatedAt = new Date().toISOString();
             },
             () => {
-              currentRecord.status = prevStatus;
-              currentFile.status = prevFileStatus;
-              currentRecord.updatedAt = prevUpdatedAt;
+              if (prevStatus !== null && this.getLiveStatus(currentRecord) === 'TRANSFERRING') {
+                currentRecord.status = prevStatus;
+              }
+              if (prevFileStatus !== null && currentFile.status === 'TRANSFERRING') {
+                currentFile.status = prevFileStatus;
+              }
+              if (
+                prevUpdatedAt !== null &&
+                prevStatus !== null &&
+                this.getLiveStatus(currentRecord) === prevStatus
+              ) {
+                currentRecord.updatedAt = prevUpdatedAt;
+              }
             },
           );
         }
@@ -808,6 +889,19 @@ export class TransferManager {
           }
           handle = await fs.open(partFilePath, 'w+');
         }
+
+        const statusBeforeRead = this.getLiveStatus(currentRecord);
+        if (statusBeforeRead !== 'TRANSFERRING') {
+          await handle.close().catch(() => {});
+          handle = null;
+          throw new TransferError(
+            409,
+            `Cannot write chunk while transfer is in state: ${statusBeforeRead}`,
+          );
+        }
+
+        // Register synchronously immediately before `for await` attaches error listeners.
+        unregisterStream = this.registerActiveStream(currentRecord.id, stream);
 
         for await (const rawChunk of stream) {
           const liveStatus = this.getLiveStatus(currentRecord);
@@ -921,33 +1015,63 @@ export class TransferManager {
 
         return { bytesReceived: newBytesReceived };
       } catch (error) {
+        const liveStatusOnError = this.getLiveStatus(currentRecord);
         if (handle !== null) {
+          if (liveStatusOnError === 'PAUSED') {
+            await handle.sync().catch(() => {});
+          }
           await handle.close().catch(() => {});
           handle = null;
         }
 
+        if (liveStatusOnError === 'CANCELLED') {
+          throw new TransferError(409, 'Transfer cancelled');
+        }
+
+        if (liveStatusOnError === 'PAUSED') {
+          const diskSize = await statSizeOrZero(partFilePath).catch(() => null);
+          if (diskSize !== null && this.getLiveStatus(currentRecord) === 'PAUSED') {
+            currentFile.bytesReceived = diskSize;
+            currentRecord.bytesReceived = sumBytesReceived(currentRecord.files);
+          }
+          throw error instanceof TransferError && error.statusCode === 409
+            ? error
+            : new TransferError(409, 'Transfer paused');
+        }
+
         if (isErrorCode(error, 'ENOSPC')) {
           const diskSize = (await statSizeOrZero(partFilePath).catch(() => null)) ?? currentSize;
-          currentFile.bytesReceived = diskSize;
-          currentFile.status = 'FAILED';
-          currentFile.error = 'Out of disk space';
-          currentRecord.bytesReceived = sumBytesReceived(currentRecord.files);
-          currentRecord.status = 'FAILED';
-          currentRecord.error = 'Out of disk space';
-          currentRecord.updatedAt = new Date().toISOString();
-          await this.saveManifest().catch(() => {});
-          this.emit({
-            type: 'failed',
-            transferId: currentRecord.id,
-            error: 'Out of disk space',
-            transfer: cloneRecord(currentRecord),
-          });
+          let markedFailed = false;
+          await this.saveManifest(() => {
+            if (this.getLiveStatus(currentRecord) === 'CANCELLED') {
+              return;
+            }
+            currentFile.bytesReceived = diskSize;
+            currentFile.status = 'FAILED';
+            currentFile.error = 'Out of disk space';
+            currentRecord.bytesReceived = sumBytesReceived(currentRecord.files);
+            currentRecord.status = 'FAILED';
+            currentRecord.error = 'Out of disk space';
+            currentRecord.updatedAt = new Date().toISOString();
+            markedFailed = true;
+          }).catch(() => {});
+          if (this.getLiveStatus(currentRecord) === 'CANCELLED') {
+            throw new TransferError(409, 'Transfer cancelled');
+          }
+          if (markedFailed || this.getLiveStatus(currentRecord) === 'FAILED') {
+            this.emit({
+              type: 'failed',
+              transferId: currentRecord.id,
+              error: 'Out of disk space',
+              transfer: cloneRecord(currentRecord),
+            });
+          }
           throw new TransferError(507, 'Out of disk space');
         }
 
-        if (currentRecord.status === 'TRANSFERRING') {
+        if (this.getLiveStatus(currentRecord) === 'TRANSFERRING') {
           const diskSize = await statSizeOrZero(partFilePath).catch(() => null);
-          if (diskSize !== null) {
+          if (diskSize !== null && this.getLiveStatus(currentRecord) === 'TRANSFERRING') {
             currentFile.bytesReceived = diskSize;
             currentRecord.bytesReceived = sumBytesReceived(currentRecord.files);
             currentRecord.updatedAt = new Date().toISOString();
@@ -956,6 +1080,8 @@ export class TransferManager {
         }
 
         throw error;
+      } finally {
+        unregisterStream?.();
       }
     });
   }
@@ -1027,190 +1153,315 @@ export class TransferManager {
     const destDir = record.destDir;
     const partDir = getPartDir(destDir, record.id);
 
-    const prevStatus = record.status;
-    const prevUpdatedAt = record.updatedAt;
+    let resolveCompletion!: () => void;
+    const completionEntry: { promise: Promise<void>; phase: 'VERIFYING' | 'FINALIZING' } = {
+      promise: new Promise<void>((resolve) => {
+        resolveCompletion = resolve;
+      }),
+      phase: 'VERIFYING',
+    };
+
+    let prevStatus: TransferStatus | null = null;
+    let prevUpdatedAt: string | null = null;
     await this.saveManifest(
       () => {
         const live = this.getLiveStatus(record);
         if (live !== 'ACCEPTED' && live !== 'TRANSFERRING') {
           throw new TransferError(409, `Transfer cannot be completed in state: ${live}`);
         }
+        prevStatus = record.status;
+        prevUpdatedAt = record.updatedAt;
         record.status = 'VERIFYING';
         record.updatedAt = new Date().toISOString();
+        this.activeCompletions.set(record.id, completionEntry);
       },
       () => {
-        record.status = prevStatus;
-        record.updatedAt = prevUpdatedAt;
+        if (this.activeCompletions.get(record.id) === completionEntry) {
+          this.activeCompletions.delete(record.id);
+        }
+        if (prevStatus !== null && this.getLiveStatus(record) === 'VERIFYING') {
+          record.status = prevStatus;
+        }
+        if (
+          prevUpdatedAt !== null &&
+          prevStatus !== null &&
+          this.getLiveStatus(record) === prevStatus
+        ) {
+          record.updatedAt = prevUpdatedAt;
+        }
+        resolveCompletion();
       },
     );
-    this.emit({
-      type: 'status',
-      transferId: record.id,
-      status: 'VERIFYING',
-      transfer: cloneRecord(record),
-    });
 
-    await this.waitForTransferWrites(record.id);
+    try {
+      if (this.getLiveStatus(record) === 'VERIFYING') {
+        this.emit({
+          type: 'status',
+          transferId: record.id,
+          status: 'VERIFYING',
+          transfer: cloneRecord(record),
+        });
+      }
 
-    // Phase A: verify every file from disk before moving any file into destDir.
-    const verifiedFiles: Array<{
-      file: TransferFileMeta;
-      partPath: string;
-      hasPartFile: boolean;
-      digest: string;
-    }> = [];
+      await this.waitForTransferWrites(record.id);
 
-    for (const file of record.files) {
+      // Phase A: verify every file from disk before moving any file into destDir.
+      const verifiedFiles: Array<{
+        file: TransferFileMeta;
+        partPath: string;
+        hasPartFile: boolean;
+        digest: string;
+      }> = [];
+
+      for (const file of record.files) {
+        if (this.getLiveStatus(record) !== 'VERIFYING') {
+          throw new TransferError(
+            409,
+            `Transfer interrupted in state: ${this.getLiveStatus(record)}`,
+          );
+        }
+        const expectedDigest = providedDigests.get(file.fileId)!;
+        if (file.sha256 !== undefined && file.sha256.toLowerCase() !== expectedDigest) {
+          return await this.failTransfer(
+            record,
+            file,
+            `SHA-256 mismatch against offer for "${file.relativePath}"`,
+            422,
+          );
+        }
+
+        const partPath = getPartFilePath(destDir, record.id, file.relativePath);
+        const diskSize = await statSizeOrZero(partPath);
+        if (this.getLiveStatus(record) !== 'VERIFYING') {
+          throw new TransferError(
+            409,
+            `Transfer interrupted in state: ${this.getLiveStatus(record)}`,
+          );
+        }
+        const hasPartFile = diskSize !== null;
+        const actualSize = diskSize ?? 0;
+
+        if (!hasPartFile && file.sizeBytes === 0) {
+          // Empty files may be finalized without an explicit zero-byte chunk upload.
+        } else if (!hasPartFile || actualSize !== file.sizeBytes) {
+          return await this.failTransfer(
+            record,
+            file,
+            `Incomplete file "${file.relativePath}": expected ${file.sizeBytes} bytes, got ${actualSize}`,
+            422,
+          );
+        }
+
+        let actualDigest: string;
+        try {
+          actualDigest = hasPartFile
+            ? await hashFileStream(partPath, (stream) =>
+                this.registerActiveStream(record.id, stream),
+              )
+            : EMPTY_SHA256;
+        } catch (error) {
+          if (this.getLiveStatus(record) !== 'VERIFYING') {
+            throw new TransferError(
+              409,
+              `Transfer interrupted in state: ${this.getLiveStatus(record)}`,
+            );
+          }
+          return await this.failTransfer(
+            record,
+            file,
+            `Failed to read "${file.relativePath}" for verification: ${error instanceof Error ? error.message : String(error)}`,
+            422,
+          );
+        }
+
+        if (this.getLiveStatus(record) !== 'VERIFYING') {
+          throw new TransferError(
+            409,
+            `Transfer interrupted in state: ${this.getLiveStatus(record)}`,
+          );
+        }
+
+        if (actualDigest !== expectedDigest) {
+          return await this.failTransfer(
+            record,
+            file,
+            `SHA-256 mismatch for "${file.relativePath}"`,
+            422,
+          );
+        }
+
+        verifiedFiles.push({ file, partPath, hasPartFile, digest: actualDigest });
+      }
+
       if (this.getLiveStatus(record) !== 'VERIFYING') {
-        throw new TransferError(409, `Transfer interrupted in state: ${this.getLiveStatus(record)}`);
-      }
-      const expectedDigest = providedDigests.get(file.fileId)!;
-      if (file.sha256 !== undefined && file.sha256.toLowerCase() !== expectedDigest) {
-        return this.failTransfer(
-          record,
-          file,
-          `SHA-256 mismatch against offer for "${file.relativePath}"`,
-          422,
+        throw new TransferError(
+          409,
+          `Transfer interrupted in state: ${this.getLiveStatus(record)}`,
         );
       }
 
-      const partPath = getPartFilePath(destDir, record.id, file.relativePath);
-      const diskSize = await statSizeOrZero(partPath);
-      const hasPartFile = diskSize !== null;
-      const actualSize = diskSize ?? 0;
+      // Flip synchronously with zero await after status check so cancelTransfer is mutually exclusive with Phase B.
+      completionEntry.phase = 'FINALIZING';
 
-      if (!hasPartFile && file.sizeBytes === 0) {
-        // Empty files may be finalized without an explicit zero-byte chunk upload.
-      } else if (!hasPartFile || actualSize !== file.sizeBytes) {
-        return this.failTransfer(
-          record,
-          file,
-          `Incomplete file "${file.relativePath}": expected ${file.sizeBytes} bytes, got ${actualSize}`,
-          422,
-        );
-      }
-
-      let actualDigest: string;
+      // Phase B: finalize verified files into destDir respecting conflictPolicy.
       try {
-        actualDigest = hasPartFile ? await hashFileStream(partPath) : EMPTY_SHA256;
+        const freeSpaceCheck = (dir: string): Promise<number> => this.getFreeSpace(dir);
+        for (const item of verifiedFiles) {
+          if (this.getLiveStatus(record) !== 'VERIFYING') {
+            throw new TransferError(
+              409,
+              `Transfer interrupted in state: ${this.getLiveStatus(record)}`,
+            );
+          }
+
+          const targetPath = getFinalFilePath(destDir, item.file.relativePath);
+          await fs.mkdir(path.dirname(targetPath), { recursive: true });
+
+          let finalPath: string;
+          if (record.conflictPolicy === 'replace') {
+            if (item.hasPartFile) {
+              await renameWithRetry(item.partPath, targetPath);
+            } else {
+              await atomicWriteFile(targetPath, Buffer.alloc(0));
+            }
+            finalPath = targetPath;
+          } else if (record.conflictPolicy === 'skip') {
+            const outcome = item.hasPartFile
+              ? await linkOrExclusiveCopy(item.partPath, targetPath, {
+                  fileSize: item.file.sizeBytes,
+                  getFreeSpaceBytes: freeSpaceCheck,
+                })
+              : await createEmptyFileExclusive(targetPath);
+            if (item.hasPartFile) {
+              await unlinkWithRetry(item.partPath);
+            }
+            void outcome;
+            finalPath = targetPath;
+          } else {
+            // keep_both: atomically claim targetPath or <stem> (n)<ext> without ever overwriting.
+            let candidateIndex = 0;
+            while (true) {
+              const candidate = buildKeepBothCandidate(targetPath, candidateIndex);
+              const outcome = item.hasPartFile
+                ? await linkOrExclusiveCopy(item.partPath, candidate, {
+                    fileSize: item.file.sizeBytes,
+                    getFreeSpaceBytes: freeSpaceCheck,
+                  })
+                : await createEmptyFileExclusive(candidate);
+              if (outcome === 'placed') {
+                if (item.hasPartFile) {
+                  await unlinkWithRetry(item.partPath);
+                }
+                finalPath = candidate;
+                break;
+              }
+              candidateIndex += 1;
+            }
+          }
+
+          item.file.finalPath = finalPath;
+          item.file.sha256 = item.digest;
+          item.file.bytesReceived = item.file.sizeBytes;
+          item.file.status = 'COMPLETED';
+          delete item.file.error;
+        }
+
+        await removeEmptyDirTree(partDir);
       } catch (error) {
         if (this.getLiveStatus(record) !== 'VERIFYING') {
-          throw new TransferError(409, `Transfer interrupted in state: ${this.getLiveStatus(record)}`);
+          throw new TransferError(
+            409,
+            `Transfer interrupted in state: ${this.getLiveStatus(record)}`,
+          );
         }
-        return this.failTransfer(
-          record,
-          file,
-          `Failed to read "${file.relativePath}" for verification: ${error instanceof Error ? error.message : String(error)}`,
-          422,
+        if (error instanceof TransferError && error.statusCode === 507) {
+          return await this.failTransfer(record, undefined, error.message, 507);
+        }
+        if (isErrorCode(error, 'ENOSPC')) {
+          return await this.failTransfer(record, undefined, 'Out of disk space', 507);
+        }
+        const message = error instanceof Error ? error.message : 'Failed to finalize transfer';
+        return await this.failTransfer(record, undefined, message, 500);
+      }
+
+      if (this.getLiveStatus(record) !== 'VERIFYING') {
+        throw new TransferError(
+          409,
+          `Transfer interrupted in state: ${this.getLiveStatus(record)}`,
         );
       }
 
-      if (actualDigest !== expectedDigest) {
-        return this.failTransfer(
-          record,
-          file,
-          `SHA-256 mismatch for "${file.relativePath}"`,
-          422,
-        );
-      }
-
-      verifiedFiles.push({ file, partPath, hasPartFile, digest: actualDigest });
-    }
-
-    if (this.getLiveStatus(record) !== 'VERIFYING') {
-      throw new TransferError(409, `Transfer interrupted in state: ${this.getLiveStatus(record)}`);
-    }
-
-    // Phase B: finalize verified files into destDir respecting conflictPolicy.
-    try {
-      for (const item of verifiedFiles) {
-        const targetPath = getFinalFilePath(destDir, item.file.relativePath);
-        await fs.mkdir(path.dirname(targetPath), { recursive: true });
-
-        let finalPath: string;
-        if (record.conflictPolicy === 'replace') {
-          if (item.hasPartFile) {
-            await renameWithRetry(item.partPath, targetPath);
-          } else {
-            await atomicWriteFile(targetPath, Buffer.alloc(0));
+      let prevSnapshot: TransferRecord | null = null;
+      await this.saveManifest(
+        () => {
+          const live = this.getLiveStatus(record);
+          if (live !== 'VERIFYING') {
+            throw new TransferError(409, `Transfer interrupted in state: ${live}`);
           }
-          finalPath = targetPath;
-        } else if (record.conflictPolicy === 'skip') {
-          const outcome = item.hasPartFile
-            ? await linkOrExclusiveCopy(item.partPath, targetPath)
-            : await createEmptyFileExclusive(targetPath);
-          if (item.hasPartFile) {
-            await unlinkWithRetry(item.partPath);
+          prevSnapshot = cloneRecord(record);
+          record.status = 'COMPLETED';
+          record.bytesReceived = record.totalBytes;
+          record.updatedAt = new Date().toISOString();
+          delete record.error;
+        },
+        () => {
+          if (
+            prevSnapshot !== null &&
+            this.transfers.get(record.id) === record &&
+            this.getLiveStatus(record) === 'COMPLETED'
+          ) {
+            this.transfers.set(record.id, prevSnapshot);
           }
-          void outcome;
-          finalPath = targetPath;
-        } else {
-          // keep_both: atomically claim targetPath or <stem> (n)<ext> without ever overwriting.
-          let candidateIndex = 0;
-          while (true) {
-            const candidate = buildKeepBothCandidate(targetPath, candidateIndex);
-            const outcome = item.hasPartFile
-              ? await linkOrExclusiveCopy(item.partPath, candidate)
-              : await createEmptyFileExclusive(candidate);
-            if (outcome === 'placed') {
-              if (item.hasPartFile) {
-                await unlinkWithRetry(item.partPath);
-              }
-              finalPath = candidate;
-              break;
-            }
-            candidateIndex += 1;
-          }
-        }
+        },
+      );
 
-        item.file.finalPath = finalPath;
-        item.file.sha256 = item.digest;
-        item.file.bytesReceived = item.file.sizeBytes;
-        item.file.status = 'COMPLETED';
-        delete item.file.error;
+      if (this.getLiveStatus(record) === 'COMPLETED') {
+        this.emit({ type: 'completed', transfer: cloneRecord(record) });
       }
-
-      await removeEmptyDirTree(partDir);
-    } catch (error) {
-      if (isErrorCode(error, 'ENOSPC')) {
-        return this.failTransfer(record, undefined, 'Out of disk space', 507);
+      return cloneRecord(record);
+    } finally {
+      if (this.activeCompletions.get(record.id) === completionEntry) {
+        this.activeCompletions.delete(record.id);
       }
-      const message = error instanceof Error ? error.message : 'Failed to finalize transfer';
-      return this.failTransfer(record, undefined, message, 500);
+      resolveCompletion();
     }
-
-    record.status = 'COMPLETED';
-    record.bytesReceived = record.totalBytes;
-    record.updatedAt = new Date().toISOString();
-    delete record.error;
-    await this.saveManifest();
-
-    const completedSnapshot = cloneRecord(record);
-    this.emit({ type: 'completed', transfer: completedSnapshot });
-    return cloneRecord(record);
   }
 
   async cancelTransfer(transferId: string): Promise<void> {
     const record = this.requireTransfer(transferId);
+    const activeCompletion = this.activeCompletions.get(record.id);
+    if (activeCompletion?.phase === 'FINALIZING') {
+      throw new TransferError(
+        409,
+        'Cannot cancel transfer while files are being finalized',
+      );
+    }
     if (record.status === 'COMPLETED') {
       throw new TransferError(409, 'Cannot cancel a completed transfer');
     }
 
     record.status = 'CANCELLED';
     record.updatedAt = new Date().toISOString();
-    await this.waitForTransferWrites(record.id);
+    this.destroyActiveStreams(record.id, 'Transfer cancelled');
 
-    for (const file of record.files) {
-      if (file.status !== 'COMPLETED') {
-        file.status = 'CANCELLED';
-      }
+    if (activeCompletion !== undefined) {
+      await activeCompletion.promise;
     }
+    await this.waitForTransferWrites(record.id);
 
     if (record.destDir) {
       await fs.rm(getPartDir(record.destDir, record.id), { recursive: true, force: true });
     }
 
-    await this.saveManifest();
+    await this.saveManifest(() => {
+      record.status = 'CANCELLED';
+      record.updatedAt = new Date().toISOString();
+      for (const file of record.files) {
+        if (file.status !== 'COMPLETED') {
+          file.status = 'CANCELLED';
+        }
+      }
+    });
     this.emit({
       type: 'status',
       transferId: record.id,
@@ -1221,88 +1472,168 @@ export class TransferManager {
 
   async pauseTransfer(transferId: string): Promise<void> {
     const record = this.requireTransfer(transferId);
+    const initialStatus = this.getLiveStatus(record);
     if (
-      record.status === 'COMPLETED' ||
-      record.status === 'CANCELLED' ||
-      record.status === 'FAILED' ||
-      record.status === 'VERIFYING'
+      initialStatus === 'COMPLETED' ||
+      initialStatus === 'CANCELLED' ||
+      initialStatus === 'FAILED' ||
+      initialStatus === 'VERIFYING'
     ) {
-      throw new TransferError(409, `Cannot pause transfer in state: ${record.status}`);
+      throw new TransferError(409, `Cannot pause transfer in state: ${initialStatus}`);
     }
-    if (record.status === 'PAUSED') {
+    if (initialStatus === 'PAUSED') {
       return;
     }
 
     record.status = 'PAUSED';
     record.updatedAt = new Date().toISOString();
+    this.destroyActiveStreams(record.id, 'Transfer paused');
     await this.waitForTransferWrites(record.id);
 
+    if (this.getLiveStatus(record) !== 'PAUSED') {
+      throw new TransferError(
+        409,
+        `Cannot pause transfer in state: ${this.getLiveStatus(record)}`,
+      );
+    }
+
+    const diskSizes = new Map<string, number>();
     if (record.destDir) {
       for (const file of record.files) {
         if (file.status === 'COMPLETED') {
           continue;
         }
         const partPath = getPartFilePath(record.destDir, record.id, file.relativePath);
-        file.bytesReceived = (await statSizeOrZero(partPath)) ?? 0;
-        file.status = 'PAUSED';
-      }
-      record.bytesReceived = sumBytesReceived(record.files);
-    } else {
-      for (const file of record.files) {
-        file.status = 'PAUSED';
+        diskSizes.set(file.fileId, (await statSizeOrZero(partPath)) ?? 0);
       }
     }
 
-    await this.saveManifest();
-    this.emit({
-      type: 'status',
-      transferId: record.id,
-      status: 'PAUSED',
-      transfer: cloneRecord(record),
-    });
+    let prevSnapshot: TransferRecord | null = null;
+    await this.saveManifest(
+      () => {
+        const live = this.getLiveStatus(record);
+        if (live !== 'PAUSED') {
+          throw new TransferError(409, `Cannot pause transfer in state: ${live}`);
+        }
+        prevSnapshot = cloneRecord(record);
+        if (record.destDir) {
+          for (const file of record.files) {
+            if (file.status === 'COMPLETED') {
+              continue;
+            }
+            const diskSize = diskSizes.get(file.fileId);
+            if (diskSize !== undefined) {
+              file.bytesReceived = diskSize;
+            }
+            file.status = 'PAUSED';
+          }
+          record.bytesReceived = sumBytesReceived(record.files);
+        } else {
+          for (const file of record.files) {
+            file.status = 'PAUSED';
+          }
+        }
+        record.updatedAt = new Date().toISOString();
+      },
+      () => {
+        if (
+          prevSnapshot !== null &&
+          this.transfers.get(record.id) === record &&
+          this.getLiveStatus(record) === 'PAUSED'
+        ) {
+          this.transfers.set(record.id, prevSnapshot);
+        }
+      },
+    );
+
+    if (this.getLiveStatus(record) === 'PAUSED') {
+      this.emit({
+        type: 'status',
+        transferId: record.id,
+        status: 'PAUSED',
+        transfer: cloneRecord(record),
+      });
+    }
   }
 
   async resumeTransfer(transferId: string): Promise<TransferRecord> {
     const record = this.requireTransfer(transferId);
-    if (record.status !== 'PAUSED') {
-      throw new TransferError(409, `Cannot resume transfer in state: ${record.status}`);
+    if (this.getLiveStatus(record) !== 'PAUSED') {
+      throw new TransferError(
+        409,
+        `Cannot resume transfer in state: ${this.getLiveStatus(record)}`,
+      );
     }
 
+    const diskSizes = new Map<string, number>();
     if (record.destDir) {
       for (const file of record.files) {
         if (file.status === 'COMPLETED') {
           continue;
         }
         const partPath = getPartFilePath(record.destDir, record.id, file.relativePath);
-        file.bytesReceived = (await statSizeOrZero(partPath)) ?? 0;
-      }
-      record.bytesReceived = sumBytesReceived(record.files);
-    }
-
-    const nextStatus: TransferStatus = record.destDir
-      ? record.bytesReceived > 0
-        ? 'TRANSFERRING'
-        : 'ACCEPTED'
-      : 'WAITING_DEST';
-
-    record.status = nextStatus;
-    record.updatedAt = new Date().toISOString();
-    delete record.error;
-
-    for (const file of record.files) {
-      if (file.status !== 'COMPLETED') {
-        file.status = nextStatus;
-        delete file.error;
+        diskSizes.set(file.fileId, (await statSizeOrZero(partPath)) ?? 0);
       }
     }
 
-    await this.saveManifest();
-    this.emit({
-      type: 'status',
-      transferId: record.id,
-      status: nextStatus,
-      transfer: cloneRecord(record),
-    });
+    let nextStatus: TransferStatus = 'WAITING_DEST';
+    let prevSnapshot: TransferRecord | null = null;
+    await this.saveManifest(
+      () => {
+        const live = this.getLiveStatus(record);
+        if (live !== 'PAUSED') {
+          throw new TransferError(409, `Cannot resume transfer in state: ${live}`);
+        }
+        prevSnapshot = cloneRecord(record);
+        if (record.destDir) {
+          for (const file of record.files) {
+            if (file.status === 'COMPLETED') {
+              continue;
+            }
+            const diskSize = diskSizes.get(file.fileId);
+            if (diskSize !== undefined) {
+              file.bytesReceived = diskSize;
+            }
+          }
+          record.bytesReceived = sumBytesReceived(record.files);
+        }
+
+        nextStatus = record.destDir
+          ? record.bytesReceived > 0
+            ? 'TRANSFERRING'
+            : 'ACCEPTED'
+          : 'WAITING_DEST';
+
+        record.status = nextStatus;
+        record.updatedAt = new Date().toISOString();
+        delete record.error;
+
+        for (const file of record.files) {
+          if (file.status !== 'COMPLETED') {
+            file.status = nextStatus;
+            delete file.error;
+          }
+        }
+      },
+      () => {
+        if (
+          prevSnapshot !== null &&
+          this.transfers.get(record.id) === record &&
+          this.getLiveStatus(record) === nextStatus
+        ) {
+          this.transfers.set(record.id, prevSnapshot);
+        }
+      },
+    );
+
+    if (this.getLiveStatus(record) === nextStatus) {
+      this.emit({
+        type: 'status',
+        transferId: record.id,
+        status: nextStatus,
+        transfer: cloneRecord(record),
+      });
+    }
     return cloneRecord(record);
   }
 
@@ -1321,10 +1652,26 @@ export class TransferManager {
 
     await this.saveManifest(
       () => {
+        const current = this.transfers.get(transferId);
+        if (!current) {
+          throw new TransferError(404, `Transfer not found: ${transferId}`);
+        }
+        if (
+          current.status !== 'COMPLETED' &&
+          current.status !== 'FAILED' &&
+          current.status !== 'CANCELLED'
+        ) {
+          throw new TransferError(
+            409,
+            `Cannot dismiss transfer in state: ${current.status}; cancel it first`,
+          );
+        }
         this.transfers.delete(transferId);
       },
       () => {
-        this.transfers.set(transferId, record);
+        if (!this.transfers.has(transferId)) {
+          this.transfers.set(transferId, record);
+        }
       },
     );
 
@@ -1392,21 +1739,70 @@ export class TransferManager {
     message: string,
     statusCode: number,
   ): Promise<never> {
-    record.status = 'FAILED';
-    record.error = message;
-    record.updatedAt = new Date().toISOString();
-    if (file !== undefined) {
-      file.status = 'FAILED';
-      file.error = message;
+    if (this.getLiveStatus(record) === 'CANCELLED') {
+      throw new TransferError(409, 'Transfer cancelled');
     }
-    await this.saveManifest().catch(() => {});
-    this.emit({
-      type: 'failed',
-      transferId: record.id,
-      error: message,
-      transfer: cloneRecord(record),
-    });
+    let markedFailed = false;
+    await this.saveManifest(() => {
+      if (this.getLiveStatus(record) === 'CANCELLED') {
+        return;
+      }
+      record.status = 'FAILED';
+      record.error = message;
+      record.updatedAt = new Date().toISOString();
+      if (file !== undefined) {
+        file.status = 'FAILED';
+        file.error = message;
+      }
+      markedFailed = true;
+    }).catch(() => {});
+    if (this.getLiveStatus(record) === 'CANCELLED') {
+      throw new TransferError(409, 'Transfer cancelled');
+    }
+    if (markedFailed || this.getLiveStatus(record) === 'FAILED') {
+      this.emit({
+        type: 'failed',
+        transferId: record.id,
+        error: message,
+        transfer: cloneRecord(record),
+      });
+    }
     throw new TransferError(statusCode, message);
+  }
+
+  private registerActiveStream(
+    transferId: string,
+    stream: NodeJS.ReadableStream,
+  ): () => void {
+    let streams = this.activeStreams.get(transferId);
+    if (!streams) {
+      streams = new Set<NodeJS.ReadableStream>();
+      this.activeStreams.set(transferId, streams);
+    }
+    streams.add(stream);
+    return () => {
+      const set = this.activeStreams.get(transferId);
+      if (set) {
+        set.delete(stream);
+        if (set.size === 0) {
+          this.activeStreams.delete(transferId);
+        }
+      }
+    };
+  }
+
+  private destroyActiveStreams(transferId: string, reason: string): void {
+    const streams = this.activeStreams.get(transferId);
+    if (!streams) {
+      return;
+    }
+    for (const stream of Array.from(streams)) {
+      if ('destroy' in stream && typeof stream.destroy === 'function') {
+        (stream as { destroy: (err?: Error) => void }).destroy(
+          new TransferError(409, reason),
+        );
+      }
+    }
   }
 
   private emit(event: TransferEvent): void {

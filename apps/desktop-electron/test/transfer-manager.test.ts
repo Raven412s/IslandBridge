@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,7 +10,12 @@ import {
   type TransferOfferRequest,
 } from '@islandbridge/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { TransferError, TransferManager } from '../src/main/transfer-manager';
+import * as atomicFile from '../src/main/atomic-file';
+import {
+  linkOrExclusiveCopy,
+  TransferError,
+  TransferManager,
+} from '../src/main/transfer-manager';
 
 function sha256Hex(data: Buffer): string {
   return crypto.createHash('sha256').update(data).digest('hex');
@@ -65,6 +71,7 @@ describe('TransferManager', () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
@@ -576,5 +583,299 @@ describe('TransferManager', () => {
     await mgr.dismissTransfer('t-life');
     expect(mgr.listTransfers()).toHaveLength(0);
     expect(events.some((e) => e.type === 'dismissed' && e.transferId === 't-life')).toBe(true);
+  });
+
+  it('cancels cleanly while completeTransfer is hashing without corrupting state or overwriting CANCELLED', async () => {
+    const mgr = createManager();
+    await mgr.init();
+
+    const data = crypto.randomBytes(1024);
+    await mgr.createOffer('dev-1', 'Tab A9', 'left', makeOffer('t-cancel-verify', [
+      { fileId: 'f1', relativePath: 'video.bin', sizeBytes: data.length },
+    ]));
+    await mgr.acceptTransfer('t-cancel-verify', destDir, 'keep_both');
+    await mgr.writeFileChunk('t-cancel-verify', 'f1', 0, data.length, bufferToStream(data));
+
+    let resolveStarted!: () => void;
+    const hashStreamStarted = new Promise<void>((resolve) => {
+      resolveStarted = resolve;
+    });
+
+    const fakeReadStream = Object.assign(
+      new Readable({
+        read() {
+          // Intentionally stall until destroyed by cancelTransfer.
+        },
+      }),
+      { path: '', bytesRead: 0, pending: true },
+    ) as unknown as fsSync.ReadStream;
+
+    vi.spyOn(fsSync, 'createReadStream').mockImplementationOnce(() => {
+      resolveStarted();
+      return fakeReadStream;
+    });
+
+    const completePromise = mgr.completeTransfer('t-cancel-verify', {
+      files: [{ fileId: 'f1', sha256: sha256Hex(data) }],
+    });
+    const completeAssertion = expect(completePromise).rejects.toMatchObject({
+      name: 'TransferError',
+      statusCode: 409,
+    });
+
+    await hashStreamStarted;
+    await mgr.cancelTransfer('t-cancel-verify');
+    await completeAssertion;
+
+    const rec = mgr.listTransfers().find((t) => t.id === 't-cancel-verify');
+    expect(rec?.status).toBe('CANCELLED');
+    await expect(fs.access(path.join(destDir, 'video.bin'))).rejects.toThrow();
+    await expect(
+      fs.access(path.join(destDir, '.islandbridge-part-t-cancel-verify')),
+    ).rejects.toThrow();
+    expect(events.some((e) => e.type === 'failed' && e.transferId === 't-cancel-verify')).toBe(false);
+    expect(events.some((e) => e.type === 'completed' && e.transfer.id === 't-cancel-verify')).toBe(false);
+  });
+
+  it('never resurrects a cancelled transfer when resumeTransfer races with cancelTransfer', async () => {
+    const mgr = createManager();
+    await mgr.init();
+
+    const data = crypto.randomBytes(1024);
+    await mgr.createOffer('dev-1', 'Tab A9', 'left', makeOffer('t-race-resume', [
+      { fileId: 'f1', relativePath: 'doc.bin', sizeBytes: data.length },
+    ]));
+    await mgr.acceptTransfer('t-race-resume', destDir, 'keep_both');
+    await mgr.writeFileChunk('t-race-resume', 'f1', 0, data.length, bufferToStream(data.subarray(0, 256)));
+    await mgr.pauseTransfer('t-race-resume');
+
+    const realStat = fs.stat.bind(fs);
+    let resolveStatStarted!: () => void;
+    let releaseStat!: () => void;
+    const statStarted = new Promise<void>((resolve) => {
+      resolveStatStarted = resolve;
+    });
+    const statGate = new Promise<void>((resolve) => {
+      releaseStat = resolve;
+    });
+
+    vi.spyOn(fs, 'stat').mockImplementationOnce(async (targetPath, opts) => {
+      resolveStatStarted();
+      await statGate;
+      return realStat(targetPath, opts as Parameters<typeof fs.stat>[1]);
+    });
+
+    const resumePromise = mgr.resumeTransfer('t-race-resume');
+    const resumeAssertion = expect(resumePromise).rejects.toMatchObject({
+      name: 'TransferError',
+      statusCode: 409,
+    });
+    await statStarted;
+
+    // Cancel completes while resumeTransfer is awaiting stat on the .part file.
+    await mgr.cancelTransfer('t-race-resume');
+    releaseStat();
+    await resumeAssertion;
+
+    const rec = mgr.listTransfers().find((t) => t.id === 't-race-resume');
+    expect(rec?.status).toBe('CANCELLED');
+    const cancelledIndex = events.findIndex(
+      (e) => e.type === 'status' && e.transferId === 't-race-resume' && e.status === 'CANCELLED',
+    );
+    expect(cancelledIndex).toBeGreaterThanOrEqual(0);
+    const resurrectedAfterCancel = events
+      .slice(cancelledIndex + 1)
+      .some((e) => e.type === 'status' && e.transferId === 't-race-resume' && e.status !== 'CANCELLED');
+    expect(resurrectedAfterCancel).toBe(false);
+  });
+
+  it('does not roll back a sibling write TRANSFERRING status when another concurrent save fails', async () => {
+    const mgr = createManager();
+    await mgr.init();
+
+    const data1 = crypto.randomBytes(256);
+    const data2 = crypto.randomBytes(256);
+    await mgr.createOffer('dev-1', 'Tab A9', 'left', makeOffer('t-rollback', [
+      { fileId: 'f1', relativePath: 'a.bin', sizeBytes: data1.length },
+      { fileId: 'f2', relativePath: 'b.bin', sizeBytes: data2.length },
+    ]));
+    await mgr.acceptTransfer('t-rollback', destDir, 'keep_both');
+
+    const realAtomicWrite = atomicFile.atomicWriteFile;
+    let firstFileId: 'f1' | 'f2' | null = null;
+    let failedSecondOnce = false;
+    const writeSpy = vi.spyOn(atomicFile, 'atomicWriteFile').mockImplementation(
+      async (filePath, content) => {
+        if (!failedSecondOnce && typeof content === 'string') {
+          const parsed = JSON.parse(content) as {
+            transfers: Array<{
+              id: string;
+              status: string;
+              files: Array<{ fileId: string; status: string }>;
+            }>;
+          };
+          const target = parsed.transfers.find((t) => t.id === 't-rollback');
+          const f1Status = target?.files.find((f) => f.fileId === 'f1')?.status;
+          const f2Status = target?.files.find((f) => f.fileId === 'f2')?.status;
+          if (firstFileId === null) {
+            if (f1Status === 'TRANSFERRING' && f2Status === 'ACCEPTED') {
+              firstFileId = 'f1';
+            } else if (f2Status === 'TRANSFERRING' && f1Status === 'ACCEPTED') {
+              firstFileId = 'f2';
+            }
+          } else if (f1Status === 'TRANSFERRING' && f2Status === 'TRANSFERRING') {
+            failedSecondOnce = true;
+            throw new Error('simulated transient manifest write failure');
+          }
+        }
+        return realAtomicWrite(filePath, content);
+      },
+    );
+
+    const [res1, res2] = await Promise.allSettled([
+      mgr.writeFileChunk('t-rollback', 'f1', 0, data1.length, bufferToStream(data1)),
+      mgr.writeFileChunk('t-rollback', 'f2', 0, data2.length, bufferToStream(data2)),
+    ]);
+
+    writeSpy.mockRestore();
+
+    expect(failedSecondOnce).toBe(true);
+    expect(firstFileId).not.toBeNull();
+    const firstRes = firstFileId === 'f1' ? res1 : res2;
+    const secondRes = firstFileId === 'f1' ? res2 : res1;
+    const secondFileId = firstFileId === 'f1' ? 'f2' : 'f1';
+    expect(firstRes.status).toBe('fulfilled');
+    expect(secondRes.status).toBe('rejected');
+
+    const rec = mgr.listTransfers().find((t) => t.id === 't-rollback');
+    expect(rec?.status).toBe('TRANSFERRING');
+    expect(rec?.files.find((f) => f.fileId === firstFileId)?.status).toBe('TRANSFERRING');
+    expect(rec?.files.find((f) => f.fileId === secondFileId)?.status).toBe('ACCEPTED');
+  });
+
+  it('destroys stalled upload streams promptly on pauseTransfer and cancelTransfer without setting FAILED', async () => {
+    const mgr = createManager();
+    await mgr.init();
+
+    await mgr.createOffer('dev-1', 'Tab A9', 'right', makeOffer('t-stalled', [
+      { fileId: 'f1', relativePath: 'slow.bin', sizeBytes: 4096 },
+    ]));
+    await mgr.acceptTransfer('t-stalled', destDir, 'keep_both');
+
+    const makeStalledStream = (chunk: Buffer): Readable => {
+      let pushed = false;
+      return new Readable({
+        read() {
+          if (!pushed) {
+            pushed = true;
+            this.push(chunk);
+          }
+          // Never push null; simulates a stalled slow upload stream.
+        },
+      });
+    };
+
+    const firstProgress = new Promise<void>((resolve) => {
+      const check = setInterval(() => {
+        if (events.some((e) => e.type === 'progress' && e.transferId === 't-stalled')) {
+          clearInterval(check);
+          resolve();
+        }
+      }, 5);
+    });
+
+    const upload1 = mgr.writeFileChunk('t-stalled', 'f1', 0, 4096, makeStalledStream(Buffer.alloc(512, 1)));
+    const upload1Assertion = expect(upload1).rejects.toMatchObject({
+      name: 'TransferError',
+      statusCode: 409,
+    });
+    await firstProgress;
+    await mgr.pauseTransfer('t-stalled');
+    await upload1Assertion;
+    const pausedRec = mgr.listTransfers().find((t) => t.id === 't-stalled');
+    expect(pausedRec?.status).toBe('PAUSED');
+    expect(pausedRec?.bytesReceived).toBe(512);
+
+    await mgr.resumeTransfer('t-stalled');
+
+    const progressCountBefore = events.filter(
+      (e) => e.type === 'progress' && e.transferId === 't-stalled',
+    ).length;
+    const secondProgress = new Promise<void>((resolve) => {
+      const check = setInterval(() => {
+        const count = events.filter(
+          (e) => e.type === 'progress' && e.transferId === 't-stalled',
+        ).length;
+        if (count > progressCountBefore) {
+          clearInterval(check);
+          resolve();
+        }
+      }, 5);
+    });
+
+    // Wait > PROGRESS_THROTTLE_MS so the next chunk emits progress immediately.
+    await new Promise((r) => setTimeout(r, 80));
+    const upload2 = mgr.writeFileChunk('t-stalled', 'f1', 512, 4096, makeStalledStream(Buffer.alloc(256, 2)));
+    const upload2Assertion = expect(upload2).rejects.toMatchObject({
+      name: 'TransferError',
+      statusCode: 409,
+    });
+    await secondProgress;
+    await mgr.cancelTransfer('t-stalled');
+    await upload2Assertion;
+    const cancelledRec = mgr.listTransfers().find((t) => t.id === 't-stalled');
+    expect(cancelledRec?.status).toBe('CANCELLED');
+    expect(events.some((e) => e.type === 'failed' && e.transferId === 't-stalled')).toBe(false);
+    await expect(
+      fs.access(path.join(destDir, '.islandbridge-part-t-stalled')),
+    ).rejects.toThrow();
+  });
+
+  it('checks free space before exclusive copy fallback when hardlinks are unsupported', async () => {
+    const srcPath = path.join(tmpDir, 'src-fallback.bin');
+    const destPath = path.join(destDir, 'dst-fallback.bin');
+    const payload = crypto.randomBytes(1024);
+    await fs.writeFile(srcPath, payload);
+
+    for (const code of ['ENOTSUP', 'EXDEV', 'EINVAL'] as const) {
+      const failingLink = async (): Promise<void> => {
+        throw Object.assign(new Error(`hardlink unsupported: ${code}`), { code });
+      };
+
+      await expect(
+        linkOrExclusiveCopy(srcPath, destPath, {
+          fileSize: payload.length,
+          getFreeSpaceBytes: async () => payload.length - 1,
+          linkFn: failingLink,
+        }),
+      ).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof TransferError &&
+          err.statusCode === 507 &&
+          err.message.includes('replace'),
+      );
+      await expect(fs.access(destPath)).rejects.toThrow();
+    }
+
+    // When sufficient space is available, fallback copies cleanly without overwriting.
+    const outcome = await linkOrExclusiveCopy(srcPath, destPath, {
+      fileSize: payload.length,
+      getFreeSpaceBytes: async () => payload.length,
+      linkFn: async () => {
+        throw Object.assign(new Error('not supported'), { code: 'ENOTSUP' });
+      },
+    });
+    expect(outcome).toBe('placed');
+    expect(await fs.readFile(destPath)).toEqual(payload);
+
+    // If destination already exists, returns 'exists' without failing 507 even on 0 free bytes.
+    const existsOutcome = await linkOrExclusiveCopy(srcPath, destPath, {
+      fileSize: payload.length,
+      getFreeSpaceBytes: async () => 0,
+      linkFn: async () => {
+        throw Object.assign(new Error('not supported'), { code: 'ENOTSUP' });
+      },
+    });
+    expect(existsOutcome).toBe('exists');
   });
 });
