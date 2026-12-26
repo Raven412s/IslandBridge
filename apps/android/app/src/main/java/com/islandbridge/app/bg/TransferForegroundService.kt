@@ -181,17 +181,30 @@ class TransferForegroundService : Service() {
         } catch (e: CancellationException) {
             synchronized(stateLock) {
                 if (activeJob === selfJob) {
-                    activeJob = null
+                    clearDrainStateLocked()
                 }
             }
             throw e
         } catch (_: Exception) {
-            synchronized(stateLock) {
+            val droppedRetryIds = synchronized(stateLock) {
                 if (activeJob === selfJob) {
-                    activeJob = null
+                    val ids = pendingRetryIds.toList()
+                    clearDrainStateLocked()
+                    ids
+                } else {
+                    emptyList()
                 }
             }
-            TransferScheduler.enqueueImmediate(app)
+            if (droppedRetryIds.isNotEmpty()) {
+                app.appScope.launch {
+                    for (id in droppedRetryIds) {
+                        app.prepareTransferForRetry(id)
+                    }
+                    TransferScheduler.enqueueImmediate(app)
+                }
+            } else {
+                TransferScheduler.enqueueImmediate(app)
+            }
         } finally {
             val shouldStop = synchronized(stateLock) {
                 activeJob == null && !rerunRequested.get()
@@ -200,6 +213,13 @@ class TransferForegroundService : Service() {
                 stopForegroundAndSelf(app)
             }
         }
+    }
+
+    private fun clearDrainStateLocked() {
+        activeJob = null
+        rerunRequested.set(false)
+        pendingRetryIds.clear()
+        pendingClearGates = false
     }
 
     override fun onDestroy() {
