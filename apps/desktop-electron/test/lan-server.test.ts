@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import { ConfigStore } from '../src/main/config-store';
 import { DiscoveryService } from '../src/main/discovery';
+import { sanitizeTransferEventForLan } from '../src/main/lan-events';
 import { LanServer } from '../src/main/lan-server';
 import { ensureTlsIdentity, type TlsIdentity } from '../src/main/tls-manager';
 import { TransferManager } from '../src/main/transfer-manager';
@@ -840,6 +841,130 @@ describe('LanServer & DiscoveryService', () => {
     } finally {
       client.close();
       discovery.stop();
+    }
+  });
+
+  it('sendEventToDevice isolates WSS events per paired device and strips local paths', async () => {
+    const devA = await pairDevice('Device A');
+    const devB = await pairDevice('Device B');
+
+    const connA = await connectWs({
+      url: `wss://127.0.0.1:${port}/ws?token=${encodeURIComponent(devA.token)}`,
+      ca: tlsIdentity.certPem,
+    });
+    const connB = await connectWs({
+      url: `wss://127.0.0.1:${port}/ws?token=${encodeURIComponent(devB.token)}`,
+      ca: tlsIdentity.certPem,
+    });
+    expect(connA.kind).toBe('open');
+    expect(connB.kind).toBe('open');
+    if (connA.kind !== 'open' || connB.kind !== 'open') {
+      return;
+    }
+
+    try {
+      const receivedA: Array<Record<string, unknown>> = [];
+      const receivedB: Array<Record<string, unknown>> = [];
+      const gotA = new Promise<void>((resolve) => {
+        connA.ws.on('message', (data) => {
+          receivedA.push(JSON.parse(String(data)) as Record<string, unknown>);
+          resolve();
+        });
+      });
+      connB.ws.on('message', (data) => {
+        receivedB.push(JSON.parse(String(data)) as Record<string, unknown>);
+      });
+
+      const sanitized = sanitizeTransferEventForLan(
+        {
+          type: 'accepted',
+          transfer: {
+            id: 'tx-isolated-1',
+            deviceId: devA.deviceId,
+            deviceName: 'Device A',
+            edge: 'left',
+            status: 'ACCEPTED',
+            destDir: 'D:\\Secret\\Folder',
+            conflictPolicy: 'keep_both',
+            files: [
+              {
+                fileId: 'f1',
+                relativePath: 'photo.jpg',
+                sizeBytes: 123,
+                mimeType: 'image/jpeg',
+                bytesReceived: 0,
+                status: 'ACCEPTED',
+                finalPath: 'D:\\Secret\\Folder\\photo.jpg',
+              },
+            ],
+            totalBytes: 123,
+            bytesReceived: 0,
+            createdAt: '2026-12-26T00:00:00.000Z',
+            updatedAt: '2026-12-26T00:00:00.000Z',
+          },
+        },
+        () => undefined,
+      );
+      expect(sanitized).not.toBeNull();
+      expect(sanitized?.deviceId).toBe(devA.deviceId);
+      server.sendEventToDevice(sanitized!.deviceId, sanitized!.payload);
+
+      await gotA;
+      await new Promise((r) => setTimeout(r, 80));
+
+      expect(receivedA).toHaveLength(1);
+      expect(receivedB).toHaveLength(0);
+      const txPayload = receivedA[0]?.transfer as Record<string, unknown>;
+      expect(txPayload.destDir).toBeUndefined();
+      const filesPayload = txPayload.files as Array<Record<string, unknown>>;
+      expect(filesPayload[0]?.finalPath).toBeUndefined();
+
+      expect(
+        sanitizeTransferEventForLan({ type: 'dismissed', transferId: 'tx-isolated-1' }, () => devA.deviceId),
+      ).toBeNull();
+
+      const closedA = new Promise<number>((resolve) => {
+        connA.ws.once('close', (code) => resolve(code));
+      });
+      server.disconnectDevice(devA.deviceId);
+      expect(await closedA).toBeGreaterThan(0);
+      expect(connB.ws.readyState).toBe(WebSocket.OPEN);
+    } finally {
+      connA.ws.close();
+      connB.ws.close();
+    }
+  });
+
+  it('invokes onDevicePaired callback with public device info on successful pairing', async () => {
+    const paired: string[] = [];
+    const customServer = new LanServer({
+      configStore,
+      transferManager,
+      tlsIdentity,
+      laptopName: 'Callback-Laptop',
+      onDevicePaired: (device) => {
+        paired.push(device.id);
+      },
+    });
+    const started = await customServer.start(0);
+    try {
+      const res = await httpsRequest({
+        port: started.port,
+        ca: tlsIdentity.certPem,
+        method: 'POST',
+        path: '/api/pair',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pin: configStore.getPairingPin(),
+          deviceName: 'Tab A9 Callback',
+          deviceType: 'tablet',
+        }),
+      });
+      expect(res.statusCode).toBe(200);
+      const body = JSON.parse(res.body) as { deviceId: string };
+      expect(paired).toEqual([body.deviceId]);
+    } finally {
+      await customServer.stop();
     }
   });
 });

@@ -37,6 +37,7 @@ export interface LanServerDeps {
   transferManager: TransferManager;
   tlsIdentity: TlsIdentity;
   laptopName?: string;
+  onDevicePaired?: (device: PairedDevice) => void;
 }
 
 interface PairAttemptState {
@@ -347,8 +348,9 @@ export class LanServer {
   private readonly transferManager: TransferManager;
   private readonly tlsIdentity: TlsIdentity;
   private readonly laptopName: string;
+  private readonly onDevicePaired?: (device: PairedDevice) => void;
   private readonly pairAttempts = new Map<string, PairAttemptState>();
-  private readonly wsClients = new Set<WebSocket>();
+  private readonly wsClients = new Map<WebSocket, string>();
   private server: https.Server | null = null;
   private wss: WebSocketServer | null = null;
   private boundPort = 0;
@@ -358,6 +360,7 @@ export class LanServer {
     this.transferManager = deps.transferManager;
     this.tlsIdentity = deps.tlsIdentity;
     this.laptopName = deps.laptopName?.trim() || os.hostname() || 'IslandBridge PC';
+    this.onDevicePaired = deps.onDevicePaired;
   }
 
   getPort(): number {
@@ -369,13 +372,45 @@ export class LanServer {
       return;
     }
     const serialized = JSON.stringify(event);
-    for (const ws of this.wsClients) {
+    for (const ws of this.wsClients.keys()) {
       if (ws.readyState === WebSocket.OPEN) {
         try {
           ws.send(serialized);
         } catch {
           // Ignore send failures on closing sockets.
         }
+      }
+    }
+  }
+
+  sendEventToDevice(deviceId: string, event: Record<string, unknown>): void {
+    if (this.wsClients.size === 0) {
+      return;
+    }
+    const serialized = JSON.stringify(event);
+    for (const [ws, clientDeviceId] of this.wsClients) {
+      if (clientDeviceId !== deviceId || ws.readyState !== WebSocket.OPEN) {
+        continue;
+      }
+      try {
+        ws.send(serialized);
+      } catch {
+        // Ignore send failures on closing sockets.
+      }
+    }
+  }
+
+  disconnectDevice(deviceId: string): void {
+    for (const [ws, clientDeviceId] of Array.from(this.wsClients.entries())) {
+      if (clientDeviceId !== deviceId) {
+        continue;
+      }
+      this.wsClients.delete(ws);
+      try {
+        ws.close(1008, 'Device unpaired');
+        ws.terminate();
+      } catch {
+        // Ignore close errors.
       }
     }
   }
@@ -449,7 +484,7 @@ export class LanServer {
     this.wss = null;
     this.boundPort = 0;
 
-    for (const ws of Array.from(this.wsClients)) {
+    for (const ws of Array.from(this.wsClients.keys())) {
       this.wsClients.delete(ws);
       try {
         ws.close(1001, 'Server shutting down');
@@ -500,7 +535,9 @@ export class LanServer {
     }
 
     const token = extractBearerToken(req) ?? url.searchParams.get('token');
-    if (token === null || token.length === 0 || this.configStore.verifyToken(token) === null) {
+    const device =
+      token === null || token.length === 0 ? null : this.configStore.verifyToken(token);
+    if (device === null) {
       rejectUpgrade(socket, 401, 'Unauthorized');
       return;
     }
@@ -512,7 +549,7 @@ export class LanServer {
     }
 
     wss.handleUpgrade(req, socket, head, (ws) => {
-      this.wsClients.add(ws);
+      this.wsClients.set(ws, device.id);
       const remove = (): void => {
         this.wsClients.delete(ws);
       };
@@ -820,6 +857,7 @@ export class LanServer {
       parsed.data.deviceType,
       'right',
     );
+    this.onDevicePaired?.(device);
 
     await sendJson(req, res, 200, {
       deviceId: device.id,
