@@ -7,9 +7,54 @@ import type { BrowserWindow, Screen } from 'electron';
 export const ISLAND_WINDOW_WIDTH = 680;
 export const ISLAND_WINDOW_HEIGHT = 560;
 
-const HIT_TEST_POLL_MS = 16;
+const WINDOW_MIN_COMPACT_WIDTH = 200;
+const WINDOW_MIN_COMPACT_HEIGHT = 64;
+const WINDOW_FIT_PAD_PX = 24;
+const WINDOW_SHRINK_DELAY_MS = 260;
 const FULLSCREEN_POLL_MS = 2000;
 const MAX_FULLSCREEN_HELPER_RESTARTS = 3;
+
+export interface WindowBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Sizes the native OS window to tightly wrap the active island shell centered at
+ * the top of the primary work area. Fitting the window eliminates the fragile
+ * WS_EX_TRANSPARENT click-through polling loop: every pixel of the island is
+ * natively clickable and areas outside the island have no window covering them.
+ */
+export function computeFittedWindowBounds(
+  workArea: WindowBounds,
+  rects: readonly InteractiveRect[],
+): WindowBounds {
+  let maxW = 0;
+  let maxH = 0;
+
+  for (const rect of rects) {
+    if (
+      !Number.isFinite(rect.width) ||
+      !Number.isFinite(rect.height) ||
+      rect.width <= 0 ||
+      rect.height <= 0
+    ) {
+      continue;
+    }
+    if (rect.width > maxW) maxW = rect.width;
+    if (rect.height > maxH) maxH = rect.height;
+  }
+
+  const rawWidth = maxW > 0 ? Math.round(maxW) + WINDOW_FIT_PAD_PX : WINDOW_MIN_COMPACT_WIDTH;
+  const rawHeight = maxH > 0 ? Math.round(maxH) + WINDOW_FIT_PAD_PX : WINDOW_MIN_COMPACT_HEIGHT;
+  const width = Math.min(ISLAND_WINDOW_WIDTH, Math.max(160, rawWidth));
+  const height = Math.min(ISLAND_WINDOW_HEIGHT, Math.max(WINDOW_MIN_COMPACT_HEIGHT, rawHeight));
+  const x = Math.round(workArea.x + (workArea.width - width) / 2);
+  const y = workArea.y;
+  return { x, y, width, height };
+}
 
 export const FULLSCREEN_CHECK_PS = [
   'Add-Type -TypeDefinition @"',
@@ -160,8 +205,7 @@ export class IslandWindowManager {
   private win: BrowserWindow | null = null;
   private screen: Screen | null = null;
   private interactiveRects: InteractiveRect[] = [];
-  private ignoringMouse = true;
-  private hitTestTimer: ReturnType<typeof setInterval> | null = null;
+  private shrinkTimer: ReturnType<typeof setTimeout> | null = null;
   private fullscreenTimer: ReturnType<typeof setInterval> | null = null;
   private fullscreenProc: ChildProcess | null = null;
   private fullscreenStdoutBuffer = '';
@@ -191,11 +235,11 @@ export class IslandWindowManager {
     this.screen = electronMod.screen;
 
     const { BrowserWindow, shell } = electronMod;
-    const position = this.computeTopCenterBounds();
+    const position = this.computeFittedBounds();
 
     const win = new BrowserWindow({
-      width: ISLAND_WINDOW_WIDTH,
-      height: ISLAND_WINDOW_HEIGHT,
+      width: position.width,
+      height: position.height,
       x: position.x,
       y: position.y,
       frame: false,
@@ -208,7 +252,7 @@ export class IslandWindowManager {
       minimizable: false,
       maximizable: false,
       fullscreenable: false,
-      focusable: false,
+      focusable: true,
       show: false,
       webPreferences: {
         preload: this.options.preloadPath,
@@ -222,8 +266,8 @@ export class IslandWindowManager {
 
     win.setAlwaysOnTop(true, 'screen-saver');
     win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: false });
-    win.setIgnoreMouseEvents(true, { forward: true });
-    this.ignoringMouse = true;
+    // Keep the fitted window natively clickable at all times (no WS_EX_TRANSPARENT polling).
+    win.setIgnoreMouseEvents(false);
 
     win.webContents.setWindowOpenHandler(({ url }) => {
       if (url.startsWith('https://') || url.startsWith('http://')) {
@@ -251,7 +295,7 @@ export class IslandWindowManager {
     });
 
     win.on('closed', () => {
-      this.stopHitTesting();
+      this.clearShrinkTimer();
       this.stopFullscreenPolling();
       this.win = null;
     });
@@ -261,7 +305,6 @@ export class IslandWindowManager {
     this.screen.on('display-added', this.onDisplayChanged);
     this.screen.on('display-removed', this.onDisplayChanged);
 
-    this.startHitTesting();
     this.syncFullscreenPolling();
 
     if (this.options.rendererUrl) {
@@ -298,7 +341,7 @@ export class IslandWindowManager {
       }
     }
     this.interactiveRects = valid;
-    this.evaluateHitTest();
+    this.applyFittedWindowSize();
   }
 
   setFocusable(focusable: boolean): void {
@@ -307,14 +350,14 @@ export class IslandWindowManager {
       return;
     }
     const next = Boolean(focusable);
-    win.setFocusable(next);
+    // Keep the fitted window natively focusable on Windows so clicking the pill
+    // or Notes inputs always works on the first click; just blur on collapse.
+    win.setFocusable(true);
     if (next) {
       win.focus();
     } else if (win.isFocused()) {
       win.blur();
     }
-    // Modifying Win32 extended styles via setFocusable can desync WS_EX_TRANSPARENT.
-    this.evaluateHitTest(true);
   }
 
   setFullscreenHide(enabled: boolean): void {
@@ -369,8 +412,8 @@ export class IslandWindowManager {
     if (win) {
       this.repositionTopCenter();
       win.setAlwaysOnTop(true, 'screen-saver');
+      win.setIgnoreMouseEvents(false);
       win.showInactive();
-      this.evaluateHitTest(true);
     }
     this.options.onVisibilityChange?.(true);
     this.syncFullscreenPolling();
@@ -406,14 +449,14 @@ export class IslandWindowManager {
     } finally {
       if (!win.isDestroyed()) {
         win.setAlwaysOnTop(true, 'screen-saver');
-        this.evaluateHitTest(true);
+        win.setIgnoreMouseEvents(false);
       }
     }
   }
 
   dispose(): void {
     this.disposed = true;
-    this.stopHitTesting();
+    this.clearShrinkTimer();
     this.stopFullscreenPolling();
     if (this.screen) {
       this.screen.off('display-metrics-changed', this.onDisplayChanged);
@@ -428,15 +471,12 @@ export class IslandWindowManager {
     this.electron = null;
   }
 
-  private computeTopCenterBounds(): { x: number; y: number } {
+  private computeFittedBounds(): WindowBounds {
     const display = this.screen?.getPrimaryDisplay();
-    if (!display) {
-      return { x: 0, y: 0 };
-    }
-    const { workArea } = display;
-    const x = Math.round(workArea.x + (workArea.width - ISLAND_WINDOW_WIDTH) / 2);
-    const y = workArea.y;
-    return { x, y };
+    const workArea: WindowBounds = display
+      ? display.workArea
+      : { x: 0, y: 0, width: ISLAND_WINDOW_WIDTH, height: ISLAND_WINDOW_HEIGHT };
+    return computeFittedWindowBounds(workArea, this.interactiveRects);
   }
 
   private repositionTopCenter(): void {
@@ -444,51 +484,56 @@ export class IslandWindowManager {
     if (!win) {
       return;
     }
-    const { x, y } = this.computeTopCenterBounds();
-    win.setBounds({
-      x,
-      y,
-      width: ISLAND_WINDOW_WIDTH,
-      height: ISLAND_WINDOW_HEIGHT,
-    });
-    this.evaluateHitTest(true);
-  }
-
-  private startHitTesting(): void {
-    if (this.hitTestTimer !== null) {
+    const target = this.computeFittedBounds();
+    const current = win.getBounds();
+    if (
+      current.x === target.x &&
+      current.y === target.y &&
+      current.width === target.width &&
+      current.height === target.height
+    ) {
       return;
     }
-    this.hitTestTimer = setInterval(() => {
-      this.evaluateHitTest();
-    }, HIT_TEST_POLL_MS);
-    this.hitTestTimer.unref?.();
+    win.setBounds(target);
   }
 
-  private stopHitTesting(): void {
-    if (this.hitTestTimer !== null) {
-      clearInterval(this.hitTestTimer);
-      this.hitTestTimer = null;
+  private clearShrinkTimer(): void {
+    if (this.shrinkTimer !== null) {
+      clearTimeout(this.shrinkTimer);
+      this.shrinkTimer = null;
     }
   }
 
-  private evaluateHitTest(force = false): void {
+  private applyFittedWindowSize(): void {
     const win = this.getWindow();
-    const screen = this.screen;
-    if (!win || !screen || !win.isVisible()) {
+    if (!win) {
+      return;
+    }
+    const target = this.computeFittedBounds();
+    const current = win.getBounds();
+    if (
+      current.x === target.x &&
+      current.y === target.y &&
+      current.width === target.width &&
+      current.height === target.height
+    ) {
+      this.clearShrinkTimer();
       return;
     }
 
-    const cursor = screen.getCursorScreenPoint();
-    const bounds = win.getBounds();
-    const localX = cursor.x - bounds.x;
-    const localY = cursor.y - bounds.y;
-    const inside = isPointInInteractiveRects(localX, localY, this.interactiveRects);
-    const shouldIgnore = !inside;
-
-    if (force || shouldIgnore !== this.ignoringMouse) {
-      this.ignoringMouse = shouldIgnore;
-      win.setIgnoreMouseEvents(shouldIgnore, { forward: true });
+    const growing = target.width > current.width || target.height > current.height;
+    if (growing) {
+      this.clearShrinkTimer();
+      win.setBounds(target);
+      return;
     }
+
+    this.clearShrinkTimer();
+    this.shrinkTimer = setTimeout(() => {
+      this.shrinkTimer = null;
+      this.repositionTopCenter();
+    }, WINDOW_SHRINK_DELAY_MS);
+    this.shrinkTimer.unref?.();
   }
 
   private syncFullscreenPolling(): void {

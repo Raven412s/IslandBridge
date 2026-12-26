@@ -224,6 +224,24 @@ export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps 
       ? 'ib-shell ib-shell--offer'
       : 'ib-shell ib-shell--compact';
 
+  if (!bridge) {
+    return (
+      <div className="ib-stage">
+        <div
+          className="ib-shell ib-shell--offer"
+          style={{ padding: '18px 20px', gap: 8, textAlign: 'center' }}
+        >
+          <strong style={{ fontSize: 14 }}>Open the floating IslandBridge desktop window</strong>
+          <span className="ib-muted">
+            This browser address (<code>localhost:5173</code>) is only Electron&rsquo;s internal UI
+            dev server. Regular browser tabs cannot access your laptop&rsquo;s Notes, media
+            controls, or LAN transfer server.
+          </span>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <MotionConfig reducedMotion="user">
       <div className="ib-stage">
@@ -359,86 +377,83 @@ export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps 
               </div>
 
               <div className="ib-body">
-                <AnimatePresence mode="wait">
-                  <motion.div
-                    key={activeTab}
-                    initial={{ opacity: 0, y: 4 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -4 }}
-                    transition={{ duration: 0.14 }}
-                  >
-                    {activeTab === 'drops' && (
-                      <DropsTab
-                        transfers={transfers}
-                        favorites={favorites}
-                        onPickFolder={() =>
-                          bridge ? bridge.pickDestinationFolder() : Promise.resolve(null)
-                        }
-                        onGetFreeSpace={(dir) =>
-                          bridge ? bridge.getDriveFreeSpace(dir) : Promise.resolve(0)
-                        }
-                        onAccept={handleAccept}
-                        onCancel={handleCancel}
-                        onPause={handlePause}
-                        onResume={handleResume}
-                        onOpenExplorer={(targetPath) =>
-                          bridge ? bridge.openInExplorer(targetPath) : Promise.resolve()
-                        }
-                        onStartDragOut={(filePath) =>
-                          bridge
-                            ? bridge.startDragOut(filePath)
-                            : Promise.resolve({ ok: false, error: 'Bridge unavailable' })
-                        }
-                        onDismiss={handleDismiss}
-                      />
-                    )}
+                <motion.div
+                  key={activeTab}
+                  initial={{ opacity: 0, y: 3 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.12 }}
+                >
+                  {activeTab === 'drops' && (
+                    <DropsTab
+                      transfers={transfers}
+                      favorites={favorites}
+                      onPickFolder={() =>
+                        bridge ? bridge.pickDestinationFolder() : Promise.resolve(null)
+                      }
+                      onGetFreeSpace={(dir) =>
+                        bridge ? bridge.getDriveFreeSpace(dir) : Promise.resolve(0)
+                      }
+                      onAccept={handleAccept}
+                      onCancel={handleCancel}
+                      onPause={handlePause}
+                      onResume={handleResume}
+                      onOpenExplorer={(targetPath) =>
+                        bridge ? bridge.openInExplorer(targetPath) : Promise.resolve()
+                      }
+                      onStartDragOut={(filePath) =>
+                        bridge
+                          ? bridge.startDragOut(filePath)
+                          : Promise.resolve({ ok: false, error: 'Bridge unavailable' })
+                      }
+                      onDismiss={handleDismiss}
+                    />
+                  )}
 
-                    {activeTab === 'media' && (
-                      <MediaTab
-                        media={media}
-                        onCommand={(cmd, posMs) =>
-                          bridge ? bridge.mediaCommand(cmd, posMs) : Promise.resolve()
-                        }
-                      />
-                    )}
+                  {activeTab === 'media' && (
+                    <MediaTab
+                      media={media}
+                      onCommand={(cmd, posMs) =>
+                        bridge ? bridge.mediaCommand(cmd, posMs) : Promise.resolve()
+                      }
+                    />
+                  )}
 
-                    {activeTab === 'notes' && (
-                      <NotesTab
-                        bridge={bridge}
-                        notes={notes}
-                        notesConfig={notesConfig}
-                        onNotesChange={setNotes}
-                        onFocusChange={(focused) => {
-                          if (focused) {
-                            setFocusable(true);
-                            resetIdleTimer();
-                          }
-                        }}
-                      />
-                    )}
-
-                    {activeTab === 'settings' && (
-                      <DevicesSettingsTab
-                        pairing={pairing}
-                        devices={devices}
-                        diagnostics={diagnostics}
-                        favorites={favorites}
-                        notesConfig={notesConfig}
-                        fullscreenHide={fullscreenHide}
-                        onRotatePin={handleRotatePin}
-                        onUpdateEdge={handleUpdateEdge}
-                        onUnpair={handleUnpair}
-                        onAddFavorite={handleAddFavorite}
-                        onRemoveFavorite={handleRemoveFavorite}
-                        onChooseExternalNotes={handleChooseExternalNotes}
-                        onOpenNotesFolder={() =>
-                          bridge ? bridge.openNotesFolder() : Promise.resolve()
+                  {activeTab === 'notes' && (
+                    <NotesTab
+                      bridge={bridge}
+                      notes={notes}
+                      notesConfig={notesConfig}
+                      onNotesChange={setNotes}
+                      onFocusChange={(focused) => {
+                        if (focused) {
+                          setFocusable(true);
+                          resetIdleTimer();
                         }
-                        onToggleFullscreenHide={toggleFullscreenHide}
-                      />
-                    )}
-                  </motion.div>
-                </AnimatePresence>
+                      }}
+                    />
+                  )}
+
+                  {activeTab === 'settings' && (
+                    <DevicesSettingsTab
+                      pairing={pairing}
+                      devices={devices}
+                      diagnostics={diagnostics}
+                      favorites={favorites}
+                      notesConfig={notesConfig}
+                      fullscreenHide={fullscreenHide}
+                      onRotatePin={handleRotatePin}
+                      onUpdateEdge={handleUpdateEdge}
+                      onUnpair={handleUnpair}
+                      onAddFavorite={handleAddFavorite}
+                      onRemoveFavorite={handleRemoveFavorite}
+                      onChooseExternalNotes={handleChooseExternalNotes}
+                      onOpenNotesFolder={() =>
+                        bridge ? bridge.openNotesFolder() : Promise.resolve()
+                      }
+                      onToggleFullscreenHide={toggleFullscreenHide}
+                    />
+                  )}
+                </motion.div>
               </div>
             </>
           )}

@@ -828,4 +828,13 @@ describe('IslandApp', () => {
       ]);
     });
   });
+
+  it('shows a clear desktop-window notice when opened in a regular browser without islandBridge', () => {
+    // @ts-expect-error simulating regular browser (localhost:5173) without preload
+    window.islandBridge = undefined;
+
+    render(<IslandApp />);
+
+    expect(screen.getByText(/Open the floating IslandBridge desktop window/i)).toBeInTheDocument();
+  });
 });

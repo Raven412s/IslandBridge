@@ -7,6 +7,7 @@ import type { InteractiveRect } from '@islandbridge/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { startCopySafeDragOut } from '../src/main/drag-out';
 import {
+  computeFittedWindowBounds,
   FULLSCREEN_CHECK_PS,
   isAllowedNavigationUrl,
   isPointInInteractiveRects,
@@ -222,5 +223,37 @@ describe('FULLSCREEN_CHECK_PS', () => {
       );
       expect(output.trim()).toBe('OK');
     }
+  });
+});
+
+describe('computeFittedWindowBounds', () => {
+  const workArea = { x: 0, y: 0, width: 1920, height: 1080 };
+
+  it('fits compact pill tightly at top-center without covering surrounding browser tabs', () => {
+    const bounds = computeFittedWindowBounds(workArea, [{ x: 255, y: 4, width: 170, height: 50 }]);
+    expect(bounds.width).toBe(194);
+    expect(bounds.height).toBe(74);
+    expect(bounds.x).toBe(Math.round((1920 - 194) / 2));
+    expect(bounds.y).toBe(0);
+  });
+
+  it('fits expanded card and clamps to max island window dimensions', () => {
+    const expanded = computeFittedWindowBounds(workArea, [{ x: 46, y: 4, width: 588, height: 468 }]);
+    expect(expanded.width).toBe(612);
+    expect(expanded.height).toBe(492);
+    expect(expanded.x).toBe(Math.round((1920 - 612) / 2));
+    expect(expanded.y).toBe(0);
+
+    const huge = computeFittedWindowBounds(workArea, [{ x: 0, y: 0, width: 900, height: 900 }]);
+    expect(huge.width).toBe(680);
+    expect(huge.height).toBe(560);
+  });
+
+  it('falls back to compact pill bounds when rects are empty', () => {
+    const empty = computeFittedWindowBounds(workArea, []);
+    expect(empty.width).toBe(200);
+    expect(empty.height).toBe(64);
+    expect(empty.x).toBe(Math.round((1920 - 200) / 2));
+    expect(empty.y).toBe(0);
   });
 });

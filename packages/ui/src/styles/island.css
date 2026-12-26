@@ -70,22 +70,24 @@
   border: 1px solid var(--ib-border);
   box-shadow: var(--ib-shadow), var(--ib-inner-highlight);
   overflow: hidden;
-  max-width: min(600px, calc(100vw - 24px));
+  max-width: 620px;
+  flex-shrink: 0;
 }
 
 .ib-shell--compact {
   border-radius: var(--ib-radius-pill);
   min-width: 162px;
+  width: max-content;
 }
 
 .ib-shell--offer {
   border-radius: var(--ib-radius-card);
-  width: min(440px, calc(100vw - 24px));
+  width: 440px;
 }
 
 .ib-shell--expanded {
   border-radius: var(--ib-radius-card);
-  width: min(580px, calc(100vw - 24px));
+  width: 580px;
 }
 
 /* Directional EdgeGlow overlay (purely visual, never blocks clicks) */
