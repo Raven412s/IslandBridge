@@ -23,6 +23,8 @@ export interface IslandBridge {
   setFocusable(focusable: boolean): Promise<void>;
   setFullscreenHide(enabled: boolean): Promise<void>;
   getDisplayInfo(): Promise<DisplayInfo>;
+  moveWindowBy(deltaX: number, deltaY: number): Promise<void>;
+  resetWindowPosition(): Promise<void>;
 
   // Transfers & Drops
   listTransfers(): Promise<TransferRecord[]>;

@@ -132,6 +132,22 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): () => void {
     return deps.windowManager.getDisplayInfo();
   });
 
+  handle(IPC_CHANNELS.windowMoveBy, (_event, deltaX: unknown, deltaY: unknown) => {
+    if (
+      typeof deltaX !== 'number' ||
+      typeof deltaY !== 'number' ||
+      !Number.isFinite(deltaX) ||
+      !Number.isFinite(deltaY)
+    ) {
+      return;
+    }
+    deps.windowManager.moveBy(deltaX, deltaY);
+  });
+
+  handle(IPC_CHANNELS.windowResetPosition, () => {
+    deps.windowManager.resetPosition();
+  });
+
   // Transfers & Drops
   handle(IPC_CHANNELS.transfersList, () => {
     return deps.transferManager.listTransfers();

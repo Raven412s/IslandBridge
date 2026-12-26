@@ -4,6 +4,8 @@ export const IPC_CHANNELS = {
   windowSetFocusable: 'window:set-focusable',
   windowSetFullscreenHide: 'window:set-fullscreen-hide',
   windowGetDisplayInfo: 'window:get-display-info',
+  windowMoveBy: 'window:move-by',
+  windowResetPosition: 'window:reset-position',
 
   // Transfers & Drops
   transfersList: 'transfers:list',

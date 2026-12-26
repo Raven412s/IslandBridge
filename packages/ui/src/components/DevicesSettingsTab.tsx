@@ -9,8 +9,10 @@ import { useEffect, useState } from 'react';
 import { copyToClipboard, edgeArrow, edgeLabel } from '../utils/format';
 import {
   IconCheck,
+  IconChevronDown,
   IconClose,
   IconCopy,
+  IconDevices,
   IconFolder,
   IconPlus,
   IconRefresh,
@@ -56,9 +58,7 @@ export function DevicesSettingsTab({
   onOpenQrModal,
 }: DevicesSettingsTabProps) {
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(devices[0]?.id ?? null);
-  const [copiedUrl, setCopiedUrl] = useState(false);
-  const [copiedFp, setCopiedFp] = useState(false);
-  const [copiedFirewall, setCopiedFirewall] = useState(false);
+  const [copiedField, setCopiedField] = useState<'pin' | 'url' | 'fp' | 'fw' | null>(null);
 
   useEffect(() => {
     if (devices.length === 0) {
@@ -72,24 +72,18 @@ export function DevicesSettingsTab({
 
   const selectedDevice = devices.find((d) => d.id === selectedDeviceId) ?? null;
 
-  const handleCopy = (text: string, which: 'url' | 'fp' | 'fw'): void => {
+  const handleCopy = (text: string, which: 'pin' | 'url' | 'fp' | 'fw'): void => {
     void copyToClipboard(text).then((ok) => {
       if (!ok) return;
-      if (which === 'url') {
-        setCopiedUrl(true);
-        window.setTimeout(() => setCopiedUrl(false), 1500);
-      } else if (which === 'fp') {
-        setCopiedFp(true);
-        window.setTimeout(() => setCopiedFp(false), 1500);
-      } else {
-        setCopiedFirewall(true);
-        window.setTimeout(() => setCopiedFirewall(false), 1500);
-      }
+      setCopiedField(which);
+      window.setTimeout(() => {
+        setCopiedField((curr) => (curr === which ? null : curr));
+      }, 1500);
     });
   };
 
   return (
-    <div className="ib-stack" style={{ gap: 10 }}>
+    <div className="ib-devices-layout">
       {diagnostics?.vpnDetected && (
         <div className="ib-card ib-card--warning ib-stack" style={{ gap: 4 }} role="alert">
           <div className="ib-row" style={{ gap: 6 }}>
@@ -105,44 +99,42 @@ export function DevicesSettingsTab({
         </div>
       )}
 
-      {/* Pairing */}
-      <div className="ib-card">
-        <h3 className="ib-section-title">Pair device</h3>
-        <div className="ib-pairing-grid">
-          {pairing?.qrDataUrl ? (
-            <button
-              type="button"
-              className="ib-qr-btn"
-              onClick={onOpenQrModal}
-              aria-label="Enlarge pairing QR code"
-              title="Click to open large scannable QR popup"
-            >
-              <img className="ib-qr" src={pairing.qrDataUrl} alt="Pairing QR" />
-              <span className="ib-qr-btn__hint">Enlarge</span>
-            </button>
-          ) : (
-            <div
-              className="ib-qr"
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                background: 'rgba(255,255,255,0.06)',
-                color: 'var(--ib-text-subtle)',
-                fontSize: 11,
-                textAlign: 'center',
-              }}
-            >
-              No QR
-            </div>
-          )}
+      {/* Hero Pairing Card */}
+      <div className="ib-pair-hero">
+        {pairing?.qrDataUrl ? (
+          <button
+            type="button"
+            className="ib-qr-btn ib-qr-btn--hero"
+            onClick={onOpenQrModal}
+            aria-label="Enlarge pairing QR code"
+            title="Click to open large scannable QR popup"
+          >
+            <img className="ib-qr ib-qr--hero" src={pairing.qrDataUrl} alt="Pairing QR" />
+            <span className="ib-qr-btn__hint">Enlarge</span>
+          </button>
+        ) : (
+          <div className="ib-qr-placeholder">No QR</div>
+        )}
 
-          <div className="ib-stack" style={{ gap: 6, minWidth: 0 }}>
-            <div className="ib-row ib-row--between">
-              <div>
-                <div className="ib-subtle">Pairing PIN</div>
-                <div className="ib-pin">{pairing?.pairingPin ?? '------'}</div>
-              </div>
+        <div className="ib-pair-hero__info">
+          <div className="ib-row ib-row--between" style={{ gap: 8 }}>
+            <div className="ib-stack" style={{ gap: 1 }}>
+              <span className="ib-section-title" style={{ margin: 0 }}>
+                Pair new device
+              </span>
+              <span className="ib-pin ib-pin--hero">{pairing?.pairingPin ?? '------'}</span>
+            </div>
+            <div className="ib-row" style={{ gap: 5 }}>
+              {pairing?.pairingPin && (
+                <button
+                  type="button"
+                  className="ib-btn ib-btn--sm"
+                  onClick={() => handleCopy(pairing.pairingPin, 'pin')}
+                >
+                  {copiedField === 'pin' ? <IconCheck size={11} /> : <IconCopy size={11} />}
+                  {copiedField === 'pin' ? 'Copied' : 'PIN'}
+                </button>
+              )}
               <button
                 type="button"
                 className="ib-btn ib-btn--sm"
@@ -152,52 +144,54 @@ export function DevicesSettingsTab({
                 Rotate
               </button>
             </div>
+          </div>
 
-            {pairing?.sendUrl && (
-              <div className="ib-code-box">
-                <code title={pairing.sendUrl}>{pairing.sendUrl}</code>
-                <button
-                  type="button"
-                  className="ib-btn ib-btn--sm"
-                  onClick={() => handleCopy(pairing.sendUrl!, 'url')}
-                >
-                  {copiedUrl ? <IconCheck size={11} /> : <IconCopy size={11} />}
-                  {copiedUrl ? 'Copied' : 'Copy'}
-                </button>
-              </div>
-            )}
-
+          <div className="ib-pair-meta-grid">
             {pairing && pairing.hostCandidates.length > 0 && (
-              <span className="ib-subtle">
-                LAN: {pairing.hostCandidates.join(', ')}:{pairing.port}
+              <span className="ib-chip ib-chip--accent" style={{ fontFamily: 'var(--ib-mono)', fontSize: 10.5 }}>
+                {pairing.hostCandidates[0]}:{pairing.port}
               </span>
             )}
-
-            {pairing?.certFingerprintSha256 && (
-              <div className="ib-code-box">
-                <code title={pairing.certFingerprintSha256}>
-                  SHA-256: {pairing.certFingerprintSha256}
-                </code>
-                <button
-                  type="button"
-                  className="ib-btn ib-btn--sm"
-                  onClick={() => handleCopy(pairing.certFingerprintSha256, 'fp')}
-                >
-                  {copiedFp ? <IconCheck size={11} /> : <IconCopy size={11} />}
-                  {copiedFp ? 'Copied' : 'Copy'}
-                </button>
-              </div>
+            {pairing?.sendUrl && (
+              <button
+                type="button"
+                className="ib-chip ib-chip--btn"
+                title={pairing.sendUrl}
+                onClick={() => handleCopy(pairing.sendUrl!, 'url')}
+              >
+                {copiedField === 'url' ? <IconCheck size={10} /> : <IconCopy size={10} />}
+                <span>{copiedField === 'url' ? 'URL copied' : '/send link'}</span>
+              </button>
             )}
           </div>
+
+          {pairing?.certFingerprintSha256 && (
+            <div className="ib-code-box">
+              <code title={pairing.certFingerprintSha256}>
+                SHA-256: {pairing.certFingerprintSha256}
+              </code>
+              <button
+                type="button"
+                className="ib-btn ib-btn--sm"
+                onClick={() => handleCopy(pairing.certFingerprintSha256, 'fp')}
+              >
+                {copiedField === 'fp' ? <IconCheck size={11} /> : <IconCopy size={11} />}
+                {copiedField === 'fp' ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
-      {/* Desk Edge Map & Paired Devices */}
-      <div className="ib-card ib-stack" style={{ gap: 8 }}>
+      {/* Connected Devices & Visual Desk Map */}
+      <div className="ib-card ib-stack" style={{ gap: 10 }}>
         <div className="ib-row ib-row--between">
-          <h3 className="ib-section-title" style={{ margin: 0 }}>
-            Paired devices &amp; desk side
-          </h3>
+          <div className="ib-row" style={{ gap: 6 }}>
+            <h3 className="ib-section-title" style={{ margin: 0 }}>
+              Connected devices
+            </h3>
+            <span className="ib-chip">{devices.length}</span>
+          </div>
           {selectedDevice && (
             <button
               type="button"
@@ -211,69 +205,85 @@ export function DevicesSettingsTab({
         </div>
 
         {devices.length === 0 ? (
-          <span className="ib-subtle">No devices paired yet. Scan the QR code from your tablet or phone.</span>
+          <div className="ib-empty" style={{ padding: '16px 12px' }}>
+            <IconDevices size={22} style={{ opacity: 0.55 }} />
+            <span className="ib-muted">No devices paired yet. Click the QR code above to scan from Android.</span>
+          </div>
         ) : (
-          <>
-            <div className="ib-row ib-row--wrap" style={{ gap: 6 }}>
+          <div className="ib-desk-split">
+            <div className="ib-device-list">
               {devices.map((d) => (
                 <button
                   key={d.id}
                   type="button"
-                  className={`ib-chip ib-chip--btn ${d.id === selectedDeviceId ? 'ib-chip--accent' : ''}`}
+                  className="ib-device-row"
+                  data-active={d.id === selectedDeviceId}
                   onClick={() => setSelectedDeviceId(d.id)}
                 >
-                  <span>{d.name}</span>
-                  <span className="ib-subtle">{edgeArrow(d.edge)}</span>
+                  <span className="ib-dot ib-dot--success" style={{ width: 7, height: 7 }} />
+                  <span className="ib-device-row__info">
+                    <span className="ib-device-row__name">{d.name}</span>
+                    <span className="ib-device-row__sub">
+                      {d.type} · enters from {edgeLabel(d.edge).toLowerCase()}
+                    </span>
+                  </span>
+                  <span className="ib-chip ib-chip--accent">{edgeArrow(d.edge)}</span>
                 </button>
               ))}
             </div>
 
             {selectedDevice && (
-              <div className="ib-desk-map" aria-label={`Desk side for ${selectedDevice.name}`}>
+              <div className="ib-desk-map-v2" aria-label={`Desk side for ${selectedDevice.name}`}>
                 {EDGES.map((edge) => (
-                  <div key={edge} className={`ib-desk-map__${edge}`}>
-                    <button
-                      type="button"
-                      className="ib-btn ib-btn--sm ib-edge-btn"
-                      data-active={selectedDevice.edge === edge}
-                      onClick={() => void onUpdateEdge(selectedDevice.id, edge)}
-                    >
-                      {edgeLabel(edge)}
-                    </button>
-                  </div>
+                  <button
+                    key={edge}
+                    type="button"
+                    className={`ib-desk-edge ib-desk-edge--${edge}`}
+                    data-active={selectedDevice.edge === edge}
+                    onClick={() => void onUpdateEdge(selectedDevice.id, edge)}
+                  >
+                    {edgeLabel(edge)}
+                  </button>
                 ))}
-                <div className="ib-desk-map__center">Laptop</div>
+                <div className="ib-laptop-glyph" aria-hidden="true">
+                  <div className="ib-laptop-glyph__screen">
+                    <span>Laptop</span>
+                  </div>
+                  <div className="ib-laptop-glyph__base" />
+                </div>
               </div>
             )}
-          </>
+          </div>
         )}
       </div>
 
-      {/* Favorite Folders */}
-      <div className="ib-card ib-stack" style={{ gap: 6 }}>
-        <div className="ib-row ib-row--between">
-          <h3 className="ib-section-title" style={{ margin: 0 }}>
-            Favorite drop folders
-          </h3>
+      {/* Preferences Group */}
+      <div className="ib-settings-group">
+        <div className="ib-setting-row">
+          <div className="ib-setting-row__text">
+            <strong>Favorite drop folders</strong>
+            <span className="ib-subtle">
+              {favorites.length === 0 ? 'Asked on every transfer' : `${favorites.length} pinned`}
+            </span>
+          </div>
           <button type="button" className="ib-btn ib-btn--sm" onClick={() => void onAddFavorite()}>
             <IconPlus size={11} />
-            Add folder
+            Add
           </button>
         </div>
-        {favorites.length === 0 ? (
-          <span className="ib-subtle">No pinned folders yet. You will still be asked on every transfer.</span>
-        ) : (
-          <div className="ib-row ib-row--wrap" style={{ gap: 6 }}>
+
+        {favorites.length > 0 && (
+          <div className="ib-setting-chips">
             {favorites.map((dir) => (
               <span key={dir} className="ib-chip" title={dir}>
                 <IconFolder size={11} />
-                <span style={{ maxWidth: 190, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                <span style={{ maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                   {dir}
                 </span>
                 <button
                   type="button"
                   className="ib-icon-btn"
-                  style={{ width: 16, height: 16 }}
+                  style={{ width: 15, height: 15 }}
                   aria-label={`Remove ${dir}`}
                   onClick={() => void onRemoveFavorite(dir)}
                 >
@@ -283,64 +293,78 @@ export function DevicesSettingsTab({
             ))}
           </div>
         )}
-      </div>
 
-      {/* Notes storage & Fullscreen auto-hide */}
-      <div className="ib-card ib-stack" style={{ gap: 8 }}>
-        <div className="ib-row ib-row--between">
-          <div style={{ minWidth: 0 }}>
-            <h3 className="ib-section-title" style={{ margin: 0 }}>
-              External notes folder
-            </h3>
-            <span className="ib-subtle" style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+        <div className="ib-setting-divider" />
+
+        <div className="ib-setting-row">
+          <div className="ib-setting-row__text">
+            <div className="ib-row" style={{ gap: 6 }}>
+              <strong>External notes folder</strong>
+              {notesConfig?.externalDir && (
+                <span className={`ib-chip ${notesConfig.externalAvailable ? 'ib-chip--success' : 'ib-chip--warning'}`}>
+                  {notesConfig.externalAvailable ? 'Synced' : 'Offline'}
+                </span>
+              )}
+            </div>
+            <span className="ib-subtle" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
               {notesConfig?.externalDir ?? 'Internal storage only'}
             </span>
           </div>
           <div className="ib-row" style={{ gap: 5 }}>
-            {notesConfig?.externalDir && (
-              <span className={`ib-chip ${notesConfig.externalAvailable ? 'ib-chip--success' : 'ib-chip--warning'}`}>
-                {notesConfig.externalAvailable ? 'Synced' : 'Offline'}
-              </span>
-            )}
             <button type="button" className="ib-btn ib-btn--sm" onClick={() => void onChooseExternalNotes()}>
-              Choose folder…
+              Choose…
             </button>
-            <button type="button" className="ib-btn ib-btn--sm" onClick={() => void onOpenNotesFolder()}>
+            <button
+              type="button"
+              className="ib-btn ib-btn--sm"
+              aria-label="Open notes folder"
+              onClick={() => void onOpenNotesFolder()}
+            >
               <IconFolder size={11} />
             </button>
           </div>
         </div>
 
-        <label className="ib-row ib-row--between" style={{ cursor: 'pointer', fontSize: 12 }}>
-          <span>Auto-hide island during fullscreen apps</span>
-          <input
-            type="checkbox"
-            checked={fullscreenHide}
-            onChange={(e) => void onToggleFullscreenHide(e.target.checked)}
-            style={{ accentColor: 'var(--ib-accent)' }}
-          />
-        </label>
-      </div>
+        <div className="ib-setting-divider" />
 
-      {/* Firewall helper */}
-      {diagnostics?.firewallCommand && (
-        <div className="ib-card ib-stack" style={{ gap: 5 }}>
-          <h3 className="ib-section-title" style={{ margin: 0 }}>
-            Windows Firewall rule (Private &amp; Public)
-          </h3>
-          <div className="ib-code-box">
-            <code title={diagnostics.firewallCommand}>{diagnostics.firewallCommand}</code>
-            <button
-              type="button"
-              className="ib-btn ib-btn--sm"
-              onClick={() => handleCopy(diagnostics.firewallCommand, 'fw')}
-            >
-              {copiedFirewall ? <IconCheck size={11} /> : <IconCopy size={11} />}
-              {copiedFirewall ? 'Copied' : 'Copy'}
-            </button>
+        <label className="ib-setting-row" style={{ cursor: 'pointer' }}>
+          <div className="ib-setting-row__text">
+            <strong>Auto-hide in fullscreen</strong>
+            <span className="ib-subtle">Hides island during games or fullscreen video</span>
           </div>
-        </div>
-      )}
+          <span className="ib-switch">
+            <input
+              type="checkbox"
+              checked={fullscreenHide}
+              onChange={(e) => void onToggleFullscreenHide(e.target.checked)}
+            />
+            <span className="ib-switch__track" />
+          </span>
+        </label>
+
+        {diagnostics?.firewallCommand && (
+          <>
+            <div className="ib-setting-divider" />
+            <details className="ib-disclosure">
+              <summary className="ib-disclosure__summary">
+                <span>Windows Firewall rule (Private &amp; Public)</span>
+                <IconChevronDown size={13} />
+              </summary>
+              <div className="ib-code-box" style={{ marginTop: 6 }}>
+                <code title={diagnostics.firewallCommand}>{diagnostics.firewallCommand}</code>
+                <button
+                  type="button"
+                  className="ib-btn ib-btn--sm"
+                  onClick={() => handleCopy(diagnostics.firewallCommand, 'fw')}
+                >
+                  {copiedField === 'fw' ? <IconCheck size={11} /> : <IconCopy size={11} />}
+                  {copiedField === 'fw' ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+            </details>
+          </>
+        )}
+      </div>
     </div>
   );
 }

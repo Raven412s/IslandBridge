@@ -15,6 +15,7 @@ import {
   IconClose,
   IconCopy,
   IconDevices,
+  IconDrag,
   IconDrop,
   IconMusic,
   IconNote,
@@ -74,6 +75,11 @@ export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps 
   const qrCloseTimerRef = useRef<number | null>(null);
   const lastSeenPairSeqRef = useRef<number>(0);
   const lastActivityRef = useRef<number>(Date.now());
+  const headerDragRef = useRef<{
+    pointerId: number;
+    lastX: number;
+    lastY: number;
+  } | null>(null);
 
   const incomingOffer = transfers.find((t) => t.status === 'WAITING_DEST') ?? null;
   const activeTransfer =
@@ -218,6 +224,56 @@ export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps 
   useEffect(() => {
     return clearQrCloseTimer;
   }, [clearQrCloseTimer]);
+
+  const handleMoveBy = useCallback(
+    (dx: number, dy: number) => {
+      void bridge?.moveWindowBy(dx, dy);
+    },
+    [bridge],
+  );
+
+  const handleResetPosition = useCallback(() => {
+    void bridge?.resetWindowPosition();
+  }, [bridge]);
+
+  const handleHeaderPointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
+    if (e.button !== 0 || !bridge) return;
+    const target = e.target as HTMLElement;
+    if (target.closest('button')) return;
+    headerDragRef.current = {
+      pointerId: e.pointerId,
+      lastX: e.screenX,
+      lastY: e.screenY,
+    };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore capture error in synthetic events.
+    }
+  };
+
+  const handleHeaderPointerMove = (e: React.PointerEvent<HTMLDivElement>): void => {
+    const state = headerDragRef.current;
+    if (!state || state.pointerId !== e.pointerId) return;
+    const dx = e.screenX - state.lastX;
+    const dy = e.screenY - state.lastY;
+    state.lastX = e.screenX;
+    state.lastY = e.screenY;
+    if (dx !== 0 || dy !== 0) {
+      handleMoveBy(dx, dy);
+    }
+  };
+
+  const handleHeaderPointerUp = (e: React.PointerEvent<HTMLDivElement>): void => {
+    const state = headerDragRef.current;
+    if (!state || state.pointerId !== e.pointerId) return;
+    headerDragRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore release error.
+    }
+  };
 
   const handleCopyQrField = (text: string, which: 'pin' | 'fp'): void => {
     void copyToClipboard(text).then((ok) => {
@@ -492,6 +548,8 @@ export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps 
                   void bridge?.mediaCommand(cmd);
                 }}
                 onOpenDrops={() => handleOpenTab('drops')}
+                onMoveBy={handleMoveBy}
+                onResetPosition={handleResetPosition}
               />
 
               <AnimatePresence>
@@ -522,7 +580,18 @@ export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps 
             </>
           ) : (
             <>
-              <div className="ib-header">
+              <div
+                className="ib-header ib-header--draggable"
+                title="Drag to move • Double-click to reset position"
+                onPointerDown={handleHeaderPointerDown}
+                onPointerMove={handleHeaderPointerMove}
+                onPointerUp={handleHeaderPointerUp}
+                onPointerCancel={handleHeaderPointerUp}
+                onDoubleClick={(e) => {
+                  if ((e.target as HTMLElement).closest('button')) return;
+                  handleResetPosition();
+                }}
+              >
                 <div className="ib-tablist" role="tablist" aria-label="IslandBridge sections">
                   <button
                     type="button"
@@ -573,14 +642,19 @@ export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps 
                   </button>
                 </div>
 
-                <button
-                  type="button"
-                  className="ib-icon-btn"
-                  aria-label="Collapse island"
-                  onClick={() => setExpanded(false)}
-                >
-                  <IconChevronUp size={15} />
-                </button>
+                <div className="ib-row" style={{ gap: 2 }}>
+                  <span className="ib-header-grip" aria-hidden="true">
+                    <IconDrag size={13} />
+                  </span>
+                  <button
+                    type="button"
+                    className="ib-icon-btn"
+                    aria-label="Collapse island"
+                    onClick={() => setExpanded(false)}
+                  >
+                    <IconChevronUp size={15} />
+                  </button>
+                </div>
               </div>
 
               <div className="ib-body">

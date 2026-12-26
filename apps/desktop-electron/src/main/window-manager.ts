@@ -30,6 +30,7 @@ export interface WindowBounds {
 export function computeFittedWindowBounds(
   workArea: WindowBounds,
   rects: readonly InteractiveRect[],
+  anchor?: { centerX: number; topY: number } | null,
 ): WindowBounds {
   let maxW = 0;
   let maxH = 0;
@@ -51,8 +52,14 @@ export function computeFittedWindowBounds(
   const rawHeight = maxH > 0 ? Math.round(maxH) + WINDOW_FIT_PAD_PX : WINDOW_MIN_COMPACT_HEIGHT;
   const width = Math.min(ISLAND_WINDOW_WIDTH, Math.max(160, rawWidth));
   const height = Math.min(ISLAND_WINDOW_HEIGHT, Math.max(WINDOW_MIN_COMPACT_HEIGHT, rawHeight));
-  const x = Math.round(workArea.x + (workArea.width - width) / 2);
-  const y = workArea.y;
+  const desiredX = anchor
+    ? Math.round(anchor.centerX - width / 2)
+    : Math.round(workArea.x + (workArea.width - width) / 2);
+  const desiredY = anchor ? Math.round(anchor.topY) : workArea.y;
+  const maxX = workArea.x + Math.max(0, workArea.width - width);
+  const maxY = workArea.y + Math.max(0, workArea.height - height);
+  const x = Math.min(maxX, Math.max(workArea.x, desiredX));
+  const y = Math.min(maxY, Math.max(workArea.y, desiredY));
   return { x, y, width, height };
 }
 
@@ -205,6 +212,7 @@ export class IslandWindowManager {
   private win: BrowserWindow | null = null;
   private screen: Screen | null = null;
   private interactiveRects: InteractiveRect[] = [];
+  private customAnchor: { centerX: number; topY: number } | null = null;
   private shrinkTimer: ReturnType<typeof setTimeout> | null = null;
   private fullscreenTimer: ReturnType<typeof setInterval> | null = null;
   private fullscreenProc: ChildProcess | null = null;
@@ -400,6 +408,39 @@ export class IslandWindowManager {
     };
   }
 
+  moveBy(deltaX: number, deltaY: number): void {
+    const win = this.getWindow();
+    if (!win || (!deltaX && !deltaY)) {
+      return;
+    }
+    const current = win.getBounds();
+    const display = this.screen?.getDisplayMatching(current) ?? this.screen?.getPrimaryDisplay();
+    const workArea: WindowBounds = display
+      ? display.workArea
+      : { x: 0, y: 0, width: ISLAND_WINDOW_WIDTH, height: ISLAND_WINDOW_HEIGHT };
+    const baseCenterX = this.customAnchor
+      ? this.customAnchor.centerX
+      : current.x + current.width / 2;
+    const baseTopY = this.customAnchor ? this.customAnchor.topY : current.y;
+    const nextAnchor = {
+      centerX: baseCenterX + deltaX,
+      topY: baseTopY + deltaY,
+    };
+    const nextBounds = computeFittedWindowBounds(workArea, this.interactiveRects, nextAnchor);
+    this.customAnchor = {
+      centerX: nextBounds.x + nextBounds.width / 2,
+      topY: nextBounds.y,
+    };
+    this.clearShrinkTimer();
+    win.setBounds(nextBounds);
+  }
+
+  resetPosition(): void {
+    this.customAnchor = null;
+    this.clearShrinkTimer();
+    this.repositionTopCenter();
+  }
+
   isVisible(): boolean {
     const win = this.getWindow();
     return win !== null && win.isVisible();
@@ -476,7 +517,7 @@ export class IslandWindowManager {
     const workArea: WindowBounds = display
       ? display.workArea
       : { x: 0, y: 0, width: ISLAND_WINDOW_WIDTH, height: ISLAND_WINDOW_HEIGHT };
-    return computeFittedWindowBounds(workArea, this.interactiveRects);
+    return computeFittedWindowBounds(workArea, this.interactiveRects, this.customAnchor);
   }
 
   private repositionTopCenter(): void {

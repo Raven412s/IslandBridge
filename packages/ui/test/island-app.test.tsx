@@ -128,6 +128,8 @@ function createMockBridge(overrides?: {
       workAreaHeight: 1040,
       scaleFactor: 1,
     })),
+    moveWindowBy: vi.fn(async () => undefined),
+    resetWindowPosition: vi.fn(async () => undefined),
 
     listTransfers: vi.fn(async () => [...transfers]),
     pickDestinationFolder: vi.fn(async () =>
@@ -939,13 +941,25 @@ describe('IslandApp', () => {
     expect(await screen.findByText('45%')).toBeInTheDocument();
     expect(container.querySelector('.ib-edge-glow__badge')).toBeNull();
 
-    // Switch manually to playing Media.
-    fireEvent.click(screen.getByRole('button', { name: 'Show playing media' }));
+    const pill = screen.getByTestId('compact-pill');
+
+    // Scroll down cycles from Upload -> playing Media (no cluttering switcher buttons).
+    fireEvent.wheel(pill, { deltaY: 100 });
     expect(await screen.findByText('Opera Video')).toBeInTheDocument();
 
-    // Switch manually to connected Device.
-    fireEvent.click(screen.getByRole('button', { name: 'Show connected device' }));
+    // Media transport buttons reveal only on hover.
+    expect(screen.queryByRole('button', { name: 'Pause' })).not.toBeInTheDocument();
+    fireEvent.pointerEnter(pill);
+    expect(await screen.findByRole('button', { name: 'Pause' })).toBeInTheDocument();
+    fireEvent.pointerLeave(pill);
+
+    // Scroll down again cycles from Media -> connected Device.
+    fireEvent.wheel(pill, { deltaY: 100 });
     expect(await screen.findByText('Tab A9')).toBeInTheDocument();
+
+    // Double-click resets dragged position.
+    fireEvent.doubleClick(pill);
+    expect(mock.bridge.resetWindowPosition).toHaveBeenCalledTimes(1);
 
     // A newly arriving upload preempts manual selection back to Upload.
     mock.emitTransfer({

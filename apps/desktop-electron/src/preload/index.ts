@@ -31,6 +31,9 @@ const islandBridge: IslandBridge = {
   setFullscreenHide: (enabled: boolean) =>
     ipcRenderer.invoke(IPC_CHANNELS.windowSetFullscreenHide, enabled),
   getDisplayInfo: () => ipcRenderer.invoke(IPC_CHANNELS.windowGetDisplayInfo),
+  moveWindowBy: (deltaX: number, deltaY: number) =>
+    ipcRenderer.invoke(IPC_CHANNELS.windowMoveBy, deltaX, deltaY),
+  resetWindowPosition: () => ipcRenderer.invoke(IPC_CHANNELS.windowResetPosition),
 
   // Transfers & Drops
   listTransfers: () => ipcRenderer.invoke(IPC_CHANNELS.transfersList),

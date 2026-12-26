@@ -7,11 +7,8 @@ import type {
 import { useEffect, useRef, useState } from 'react';
 import { edgeArrow, formatBytes } from '../utils/format';
 import {
-  IconChevronDown,
-  IconChevronUp,
   IconDevices,
   IconDrop,
-  IconMusic,
   IconNext,
   IconPause,
   IconPlay,
@@ -29,7 +26,11 @@ export interface CompactPillProps {
   onToggleExpand: () => void;
   onMediaCommand: (cmd: MediaCommand) => void;
   onOpenDrops: () => void;
+  onMoveBy?: (deltaX: number, deltaY: number) => void;
+  onResetPosition?: () => void;
 }
+
+const DRAG_THRESHOLD_PX = 5;
 
 export function CompactPill({
   media,
@@ -40,11 +41,26 @@ export function CompactPill({
   onToggleExpand,
   onMediaCommand,
   onOpenDrops,
+  onMoveBy,
+  onResetPosition,
 }: CompactPillProps) {
   const [manualMode, setManualMode] = useState<PillMode | null>(null);
+  const [hovered, setHovered] = useState(false);
+  const [dragging, setDragging] = useState(false);
+
   const uploadItem = activeOffer ?? activeTransfer;
   const uploadId = uploadItem?.id ?? null;
   const prevUploadIdRef = useRef<string | null>(uploadId);
+
+  const dragStateRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    lastX: number;
+    lastY: number;
+    moved: boolean;
+  } | null>(null);
+  const suppressClickRef = useRef(false);
 
   // Any newly arriving upload/offer always preempts manual selection (highest priority).
   useEffect(() => {
@@ -69,6 +85,92 @@ export function CompactPill({
       ? manualMode
       : availableModes[0] ?? 'idle';
 
+  const cycleMode = (direction: 1 | -1): void => {
+    if (availableModes.length <= 1) return;
+    const currentIdx = Math.max(0, availableModes.indexOf(effectiveMode as PillMode));
+    const nextIdx = (currentIdx + direction + availableModes.length) % availableModes.length;
+    setManualMode(availableModes[nextIdx]!);
+  };
+
+  const handleWheel = (e: React.WheelEvent<HTMLDivElement>): void => {
+    if (availableModes.length <= 1) return;
+    if (Math.abs(e.deltaY) < 4) return;
+    e.preventDefault();
+    e.stopPropagation();
+    cycleMode(e.deltaY > 0 ? 1 : -1);
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
+    if (e.button !== 0 || !onMoveBy) return;
+    const target = e.target as HTMLElement;
+    if (target.closest('button')) return;
+    dragStateRef.current = {
+      pointerId: e.pointerId,
+      startX: e.screenX,
+      startY: e.screenY,
+      lastX: e.screenX,
+      lastY: e.screenY,
+      moved: false,
+    };
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>): void => {
+    const state = dragStateRef.current;
+    if (!state || state.pointerId !== e.pointerId || !onMoveBy) return;
+    const totalDx = e.screenX - state.startX;
+    const totalDy = e.screenY - state.startY;
+    if (!state.moved && Math.hypot(totalDx, totalDy) >= DRAG_THRESHOLD_PX) {
+      state.moved = true;
+      setDragging(true);
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore capture failure in synthetic/jsdom events.
+      }
+    }
+    if (state.moved) {
+      const stepX = e.screenX - state.lastX;
+      const stepY = e.screenY - state.lastY;
+      state.lastX = e.screenX;
+      state.lastY = e.screenY;
+      if (stepX !== 0 || stepY !== 0) {
+        onMoveBy(stepX, stepY);
+      }
+    }
+  };
+
+  const finishDrag = (e: React.PointerEvent<HTMLDivElement>): void => {
+    const state = dragStateRef.current;
+    if (!state || state.pointerId !== e.pointerId) return;
+    if (state.moved) {
+      suppressClickRef.current = true;
+      setDragging(false);
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // Ignore release failure.
+      }
+    }
+    dragStateRef.current = null;
+  };
+
+  const handleClick = (): void => {
+    if (suppressClickRef.current) {
+      suppressClickRef.current = false;
+      return;
+    }
+    onToggleExpand();
+  };
+
+  const handleDoubleClick = (e: React.MouseEvent<HTMLDivElement>): void => {
+    if (!onResetPosition) return;
+    const target = e.target as HTMLElement;
+    if (target.closest('button')) return;
+    e.stopPropagation();
+    suppressClickRef.current = true;
+    onResetPosition();
+  };
+
   const pct =
     activeTransfer && activeTransfer.totalBytes > 0
       ? Math.min(100, Math.round((activeTransfer.bytesReceived / activeTransfer.totalBytes) * 100))
@@ -79,25 +181,55 @@ export function CompactPill({
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
       onToggleExpand();
+    } else if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
+      if (availableModes.length > 1) {
+        e.preventDefault();
+        cycleMode(1);
+      }
+    } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
+      if (availableModes.length > 1) {
+        e.preventDefault();
+        cycleMode(-1);
+      }
     }
   };
 
   return (
     <div
       data-testid="compact-pill"
+      data-mode={effectiveMode}
+      data-hovered={hovered}
+      data-dragging={dragging}
       role="button"
       tabIndex={0}
       aria-expanded={expanded}
       aria-label="IslandBridge"
+      title={
+        availableModes.length > 1
+          ? 'Click to open • Scroll to switch view • Drag to move • Double-click to reset'
+          : 'Click to open • Drag to move • Double-click to reset'
+      }
       className="ib-pill"
-      onClick={onToggleExpand}
+      onPointerEnter={() => setHovered(true)}
+      onPointerLeave={() => {
+        setHovered(false);
+        dragStateRef.current = null;
+        setDragging(false);
+      }}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={finishDrag}
+      onPointerCancel={finishDrag}
+      onWheel={handleWheel}
+      onClick={handleClick}
+      onDoubleClick={handleDoubleClick}
       onKeyDown={handleKeyDown}
     >
       <div className="ib-pill__left">
         {effectiveMode === 'upload' && activeOffer ? (
           <>
             <span className="ib-dot ib-dot--warning" />
-            <IconDrop size={14} />
+            <IconDrop size={13} />
             <span className="ib-pill__title">
               {edgeArrow(activeOffer.edge)} {activeOffer.deviceName}
             </span>
@@ -106,7 +238,6 @@ export function CompactPill({
         ) : effectiveMode === 'upload' && activeTransfer ? (
           <>
             <span className="ib-dot" />
-            <IconDrop size={14} />
             <span className="ib-pill__title">{activeTransfer.deviceName}</span>
             <div className="ib-mini-progress" aria-label="Transfer progress">
               <div style={{ width: `${pct}%` }} />
@@ -115,15 +246,12 @@ export function CompactPill({
           </>
         ) : effectiveMode === 'media' ? (
           <>
-            <div className="ib-eq" aria-hidden="true">
-              <span />
-              <span />
-              <span />
-            </div>
-            {media.thumbnailDataUrl && (
+            {media.thumbnailDataUrl ? (
               <img className="ib-pill__art" src={media.thumbnailDataUrl} alt="" />
+            ) : (
+              <span className="ib-dot ib-dot--success" />
             )}
-            <span className="ib-pill__title">{media.title}</span>
+            <span className="ib-pill__title ib-pill__title--media">{media.title}</span>
           </>
         ) : effectiveMode === 'device' && connectedDevice ? (
           <>
@@ -140,52 +268,6 @@ export function CompactPill({
       </div>
 
       <div className="ib-pill__right">
-        {availableModes.length > 1 && (
-          <div
-            className="ib-pill__switcher"
-            role="group"
-            aria-label="Switch island view"
-            onClick={(e) => e.stopPropagation()}
-          >
-            {hasUpload && (
-              <button
-                type="button"
-                className="ib-pill__switch-btn"
-                data-active={effectiveMode === 'upload'}
-                aria-label="Show upload"
-                title="Upload"
-                onClick={() => setManualMode('upload')}
-              >
-                <IconDrop size={11} />
-              </button>
-            )}
-            {hasMedia && (
-              <button
-                type="button"
-                className="ib-pill__switch-btn"
-                data-active={effectiveMode === 'media'}
-                aria-label="Show playing media"
-                title="Media"
-                onClick={() => setManualMode('media')}
-              >
-                <IconMusic size={11} />
-              </button>
-            )}
-            {hasDevice && (
-              <button
-                type="button"
-                className="ib-pill__switch-btn"
-                data-active={effectiveMode === 'device'}
-                aria-label="Show connected device"
-                title="Device"
-                onClick={() => setManualMode('device')}
-              >
-                <IconDevices size={11} />
-              </button>
-            )}
-          </div>
-        )}
-
         {effectiveMode === 'upload' && activeOffer && (
           <button
             type="button"
@@ -199,47 +281,63 @@ export function CompactPill({
           </button>
         )}
 
-        {effectiveMode === 'media' && hasMedia && (
+        {effectiveMode === 'media' && hasMedia && !hovered && (
+          <div className="ib-eq" aria-hidden="true">
+            <span />
+            <span />
+            <span />
+          </div>
+        )}
+
+        {effectiveMode === 'media' && hasMedia && hovered && (
           <div className="ib-pill__quick">
             <button
               type="button"
-              className="ib-icon-btn"
+              className="ib-icon-btn ib-icon-btn--pill"
               aria-label="Previous track"
               onClick={(e) => {
                 e.stopPropagation();
                 onMediaCommand('prev');
               }}
             >
-              <IconPrev size={12} />
+              <IconPrev size={11} />
             </button>
             <button
               type="button"
-              className="ib-icon-btn"
+              className="ib-icon-btn ib-icon-btn--pill"
               aria-label={media.playing ? 'Pause' : 'Play'}
               onClick={(e) => {
                 e.stopPropagation();
                 onMediaCommand('toggle');
               }}
             >
-              {media.playing ? <IconPause size={12} /> : <IconPlay size={12} />}
+              {media.playing ? <IconPause size={11} /> : <IconPlay size={11} />}
             </button>
             <button
               type="button"
-              className="ib-icon-btn"
+              className="ib-icon-btn ib-icon-btn--pill"
               aria-label="Next track"
               onClick={(e) => {
                 e.stopPropagation();
                 onMediaCommand('next');
               }}
             >
-              <IconNext size={12} />
+              <IconNext size={11} />
             </button>
           </div>
         )}
 
-        <span className="ib-subtle" style={{ display: 'inline-flex', alignItems: 'center' }}>
-          {expanded ? <IconChevronUp size={14} /> : <IconChevronDown size={14} />}
-        </span>
+        {availableModes.length > 1 && (
+          <div className="ib-pill__dots" aria-hidden="true">
+            {availableModes.map((mode) => (
+              <span
+                key={mode}
+                className="ib-pill__mode-dot"
+                data-active={effectiveMode === mode}
+              />
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );
