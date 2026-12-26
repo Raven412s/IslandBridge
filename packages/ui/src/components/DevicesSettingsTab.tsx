@@ -33,6 +33,7 @@ export interface DevicesSettingsTabProps {
   onChooseExternalNotes: () => Promise<void>;
   onOpenNotesFolder: () => Promise<void>;
   onToggleFullscreenHide: (enabled: boolean) => Promise<void>;
+  onOpenQrModal: () => void;
 }
 
 const EDGES: DeviceEdge[] = ['top', 'left', 'right', 'bottom'];
@@ -52,6 +53,7 @@ export function DevicesSettingsTab({
   onChooseExternalNotes,
   onOpenNotesFolder,
   onToggleFullscreenHide,
+  onOpenQrModal,
 }: DevicesSettingsTabProps) {
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(devices[0]?.id ?? null);
   const [copiedUrl, setCopiedUrl] = useState(false);
@@ -104,7 +106,16 @@ export function DevicesSettingsTab({
         <h3 className="ib-section-title">Pair device</h3>
         <div className="ib-pairing-grid">
           {pairing?.qrDataUrl ? (
-            <img className="ib-qr" src={pairing.qrDataUrl} alt="Pairing QR" />
+            <button
+              type="button"
+              className="ib-qr-btn"
+              onClick={onOpenQrModal}
+              aria-label="Enlarge pairing QR code"
+              title="Click to open large scannable QR popup"
+            >
+              <img className="ib-qr" src={pairing.qrDataUrl} alt="Pairing QR" />
+              <span className="ib-qr-btn__hint">Enlarge</span>
+            </button>
           ) : (
             <div
               className="ib-qr"

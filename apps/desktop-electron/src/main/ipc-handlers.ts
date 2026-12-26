@@ -66,8 +66,8 @@ export async function buildPairingInfo(deps: {
   let qrDataUrl: string | null = null;
   try {
     qrDataUrl = await QRCode.toDataURL(qrPayload, {
-      margin: 1,
-      width: 256,
+      margin: 2,
+      width: 512,
       errorCorrectionLevel: 'M',
     });
   } catch {

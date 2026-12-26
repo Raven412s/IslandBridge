@@ -81,11 +81,17 @@ function applyTransferEvent(list: TransferRecord[], event: TransferEvent): Trans
   }
 }
 
+export interface PairedDeviceNotification {
+  device: PairedDevice;
+  seq: number;
+}
+
 export interface IslandBridgeState {
   bridge: IslandBridge | null;
   ready: boolean;
   transfers: TransferRecord[];
   devices: PairedDevice[];
+  lastPairedEvent: PairedDeviceNotification | null;
   media: MediaState;
   notes: NoteSummary[];
   notesConfig: NotesConfig | null;
@@ -110,6 +116,7 @@ export function useIslandBridge(): IslandBridgeState {
   const [ready, setReady] = useState(false);
   const [transfers, setTransfers] = useState<TransferRecord[]>([]);
   const [devices, setDevices] = useState<PairedDevice[]>([]);
+  const [lastPairedEvent, setLastPairedEvent] = useState<PairedDeviceNotification | null>(null);
   const [media, setMedia] = useState<MediaState>(EMPTY_MEDIA);
   const [notes, setNotes] = useState<NoteSummary[]>([]);
   const [notesConfig, setNotesConfig] = useState<NotesConfig | null>(null);
@@ -205,6 +212,9 @@ export function useIslandBridge(): IslandBridgeState {
           copy[idx] = event.device;
           return copy;
         });
+        if (event.type === 'paired') {
+          setLastPairedEvent((prev) => ({ device: event.device, seq: (prev?.seq ?? 0) + 1 }));
+        }
       } else if (event.type === 'unpaired') {
         setDevices((prev) => prev.filter((d) => d.id !== event.deviceId));
       } else if (event.type === 'pin-rotated') {
@@ -258,6 +268,7 @@ export function useIslandBridge(): IslandBridgeState {
     ready,
     transfers,
     devices,
+    lastPairedEvent,
     media,
     notes,
     notesConfig,

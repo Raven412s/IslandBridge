@@ -959,4 +959,58 @@ describe('IslandApp', () => {
     });
     expect(await screen.findByRole('button', { name: 'Review' })).toBeInTheDocument();
   });
+
+  it('opens an enlarged QR popup that stays open past idle timeout until scanned and closes on paired event or Escape', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const mock = createMockBridge();
+      window.islandBridge = mock.bridge;
+
+      render(<IslandApp idleCollapseMs={2000} />);
+      fireEvent.click(await screen.findByTestId('compact-pill'));
+      fireEvent.click(await screen.findByRole('tab', { name: /Devices/i }));
+
+      const enlargeBtn = await screen.findByRole('button', { name: /Enlarge pairing QR code/i });
+      fireEvent.click(enlargeBtn);
+
+      expect(await screen.findByRole('dialog', { name: /Pair device QR code/i })).toBeInTheDocument();
+      expect(screen.getByAltText('Large pairing QR code')).toBeInTheDocument();
+
+      // Stays open well past the idle collapse timeout while waiting for scan.
+      await act(async () => {
+        vi.advanceTimersByTime(5000);
+      });
+      expect(screen.getByRole('dialog', { name: /Pair device QR code/i })).toBeInTheDocument();
+
+      // Pressing Escape closes the popup without collapsing the island.
+      fireEvent.keyDown(window, { key: 'Escape' });
+      expect(screen.queryByRole('dialog', { name: /Pair device QR code/i })).not.toBeInTheDocument();
+      expect(screen.getByRole('tab', { name: /Devices/i })).toBeInTheDocument();
+
+      // Reopen and simulate a device scanning and pairing -> shows confirmation then auto-closes.
+      fireEvent.click(screen.getByRole('button', { name: /Enlarge pairing QR code/i }));
+      expect(await screen.findByRole('dialog', { name: /Pair device QR code/i })).toBeInTheDocument();
+
+      act(() => {
+        mock.emitDevice({
+          type: 'paired',
+          device: {
+            id: 'dev-sm-x115',
+            name: 'Galaxy Tab A9',
+            type: 'tablet',
+            edge: 'left',
+            pairedAt: '2026-12-26T18:00:00.000Z',
+          },
+        });
+      });
+
+      expect(await screen.findByText(/Paired with Galaxy Tab A9/i)).toBeInTheDocument();
+      await act(async () => {
+        vi.advanceTimersByTime(1300);
+      });
+      expect(screen.queryByRole('dialog', { name: /Pair device QR code/i })).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

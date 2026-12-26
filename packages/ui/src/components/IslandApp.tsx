@@ -1,19 +1,24 @@
-import type { ConflictPolicy, DeviceEdge } from '@islandbridge/shared';
+import type { ConflictPolicy, DeviceEdge, PairedDevice } from '@islandbridge/shared';
 import { AnimatePresence, motion, MotionConfig } from 'framer-motion';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useInteractiveRects } from '../hooks/useInteractiveRects';
 import { useIslandBridge } from '../hooks/useIslandBridge';
 import '../styles/island.css';
+import { copyToClipboard } from '../utils/format';
 import { CompactPill } from './CompactPill';
 import { DevicesSettingsTab } from './DevicesSettingsTab';
 import { DropsTab } from './DropsTab';
 import { EdgeGlow } from './EdgeGlow';
 import {
+  IconCheck,
   IconChevronUp,
+  IconClose,
+  IconCopy,
   IconDevices,
   IconDrop,
   IconMusic,
   IconNote,
+  IconRefresh,
 } from './Icons';
 import { MediaTab } from './MediaTab';
 import { NotesTab } from './NotesTab';
@@ -39,6 +44,7 @@ export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps 
     bridge,
     transfers,
     devices,
+    lastPairedEvent,
     media,
     notes,
     notesConfig,
@@ -58,9 +64,15 @@ export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps 
 
   const [expanded, setExpanded] = useState(false);
   const [activeTab, setActiveTab] = useState<IslandTab>('drops');
+  const [qrModalOpen, setQrModalOpen] = useState(false);
+  const [qrPairedDevice, setQrPairedDevice] = useState<PairedDevice | null>(null);
+  const [copiedQrPin, setCopiedQrPin] = useState(false);
+  const [copiedQrFp, setCopiedQrFp] = useState(false);
   const shellRef = useRef<HTMLDivElement | null>(null);
   const idleTimerRef = useRef<number | null>(null);
   const idlePollRef = useRef<number | null>(null);
+  const qrCloseTimerRef = useRef<number | null>(null);
+  const lastSeenPairSeqRef = useRef<number>(0);
   const lastActivityRef = useRef<number>(Date.now());
 
   const incomingOffer = transfers.find((t) => t.status === 'WAITING_DEST') ?? null;
@@ -91,6 +103,8 @@ export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps 
   const syncInteractiveRects = useInteractiveRects(shellRef, [
     expanded,
     activeTab,
+    qrModalOpen,
+    Boolean(qrPairedDevice),
     Boolean(incomingOffer),
     Boolean(activeTransfer),
     media.playing,
@@ -129,7 +143,7 @@ export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps 
       window.clearTimeout(idleTimerRef.current);
       idleTimerRef.current = null;
     }
-    if (!expanded || incomingOffer || idleCollapseMs <= 0) {
+    if (!expanded || incomingOffer || qrModalOpen || idleCollapseMs <= 0) {
       if (idlePollRef.current !== null) {
         window.clearInterval(idlePollRef.current);
         idlePollRef.current = null;
@@ -148,12 +162,75 @@ export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps 
         }
       }, 1000);
     }
-  }, [clearIdleTimer, expanded, incomingOffer, idleCollapseMs]);
+  }, [clearIdleTimer, expanded, incomingOffer, qrModalOpen, idleCollapseMs]);
 
   useEffect(() => {
     resetIdleTimer();
     return clearIdleTimer;
-  }, [resetIdleTimer, clearIdleTimer, activeTab]);
+  }, [resetIdleTimer, clearIdleTimer, activeTab, qrModalOpen]);
+
+  const clearQrCloseTimer = useCallback(() => {
+    if (qrCloseTimerRef.current !== null) {
+      window.clearTimeout(qrCloseTimerRef.current);
+      qrCloseTimerRef.current = null;
+    }
+  }, []);
+
+  const closeQrModal = useCallback(() => {
+    clearQrCloseTimer();
+    setQrModalOpen(false);
+    setQrPairedDevice(null);
+  }, [clearQrCloseTimer]);
+
+  const openQrModal = useCallback(() => {
+    clearQrCloseTimer();
+    lastSeenPairSeqRef.current = lastPairedEvent?.seq ?? 0;
+    setQrPairedDevice(null);
+    setQrModalOpen(true);
+    void refreshPairingAndDiagnostics();
+  }, [clearQrCloseTimer, lastPairedEvent?.seq, refreshPairingAndDiagnostics]);
+
+  useEffect(() => {
+    if (!qrModalOpen || !lastPairedEvent) return;
+    if (lastPairedEvent.seq <= lastSeenPairSeqRef.current) return;
+    lastSeenPairSeqRef.current = lastPairedEvent.seq;
+    setQrPairedDevice(lastPairedEvent.device);
+    clearQrCloseTimer();
+    qrCloseTimerRef.current = window.setTimeout(() => {
+      qrCloseTimerRef.current = null;
+      setQrModalOpen(false);
+      setQrPairedDevice(null);
+    }, 1200);
+  }, [clearQrCloseTimer, lastPairedEvent, qrModalOpen]);
+
+  useEffect(() => {
+    if (!qrModalOpen) return;
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeQrModal();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [closeQrModal, qrModalOpen]);
+
+  useEffect(() => {
+    return clearQrCloseTimer;
+  }, [clearQrCloseTimer]);
+
+  const handleCopyQrField = (text: string, which: 'pin' | 'fp'): void => {
+    void copyToClipboard(text).then((ok) => {
+      if (!ok) return;
+      if (which === 'pin') {
+        setCopiedQrPin(true);
+        window.setTimeout(() => setCopiedQrPin(false), 1500);
+      } else {
+        setCopiedQrFp(true);
+        window.setTimeout(() => setCopiedQrFp(false), 1500);
+      }
+    });
+  };
 
   const handleOpenTab = (tab: IslandTab): void => {
     setActiveTab(tab);
@@ -240,11 +317,13 @@ export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps 
     if (cfg) setNotesConfig(cfg);
   };
 
-  const shellClass = expanded
-    ? 'ib-shell ib-shell--expanded'
-    : incomingOffer
-      ? 'ib-shell ib-shell--offer'
-      : 'ib-shell ib-shell--compact';
+  const shellClass = qrModalOpen
+    ? 'ib-shell ib-shell--qr'
+    : expanded
+      ? 'ib-shell ib-shell--expanded'
+      : incomingOffer
+        ? 'ib-shell ib-shell--offer'
+        : 'ib-shell ib-shell--compact';
 
   if (!bridge) {
     return (
@@ -290,7 +369,114 @@ export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps 
             )}
           </AnimatePresence>
 
-          {!expanded ? (
+          {qrModalOpen ? (
+            <div
+              className="ib-qr-dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Pair device QR code"
+            >
+              <div className="ib-qr-dialog__head">
+                <div className="ib-row" style={{ gap: 7 }}>
+                  <span className={`ib-dot ${qrPairedDevice ? 'ib-dot--success' : ''}`} />
+                  <strong style={{ fontSize: 13.5 }}>
+                    {qrPairedDevice
+                      ? `Paired with ${qrPairedDevice.name}`
+                      : 'Scan to pair device'}
+                  </strong>
+                </div>
+                <button
+                  type="button"
+                  className="ib-icon-btn"
+                  aria-label="Close QR popup"
+                  onClick={closeQrModal}
+                >
+                  <IconClose size={15} />
+                </button>
+              </div>
+
+              {qrPairedDevice ? (
+                <div className="ib-qr-dialog__paired">
+                  <div className="ib-qr-dialog__check">
+                    <IconCheck size={32} />
+                  </div>
+                  <div style={{ fontSize: 15, fontWeight: 650 }}>
+                    {qrPairedDevice.name} connected
+                  </div>
+                  <span className="ib-muted">Closing popup…</span>
+                </div>
+              ) : (
+                <>
+                  <div className="ib-qr-dialog__frame">
+                    {pairing?.qrDataUrl ? (
+                      <img
+                        className="ib-qr-dialog__img"
+                        src={pairing.qrDataUrl}
+                        alt="Large pairing QR code"
+                      />
+                    ) : (
+                      <span className="ib-muted">QR unavailable</span>
+                    )}
+                  </div>
+
+                  <div className="ib-qr-dialog__meta">
+                    <div className="ib-row ib-row--between" style={{ gap: 8 }}>
+                      <div>
+                        <div className="ib-subtle">
+                          {pairing?.hostCandidates.length
+                            ? `${pairing.hostCandidates.join(', ')}:${pairing.port}`
+                            : 'Waiting for network…'}
+                        </div>
+                        <div className="ib-pin" style={{ fontSize: 22 }}>
+                          {pairing?.pairingPin ?? '------'}
+                        </div>
+                      </div>
+                      <div className="ib-row" style={{ gap: 6 }}>
+                        {pairing?.pairingPin && (
+                          <button
+                            type="button"
+                            className="ib-btn ib-btn--sm"
+                            onClick={() => handleCopyQrField(pairing.pairingPin, 'pin')}
+                          >
+                            {copiedQrPin ? <IconCheck size={11} /> : <IconCopy size={11} />}
+                            {copiedQrPin ? 'Copied' : 'PIN'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="ib-btn ib-btn--sm"
+                          onClick={() => void handleRotatePin()}
+                        >
+                          <IconRefresh size={11} />
+                          Rotate
+                        </button>
+                      </div>
+                    </div>
+
+                    {pairing?.certFingerprintSha256 && (
+                      <div className="ib-code-box">
+                        <code title={pairing.certFingerprintSha256}>
+                          SHA-256: {pairing.certFingerprintSha256}
+                        </code>
+                        <button
+                          type="button"
+                          className="ib-btn ib-btn--sm"
+                          onClick={() => handleCopyQrField(pairing.certFingerprintSha256, 'fp')}
+                        >
+                          {copiedQrFp ? <IconCheck size={11} /> : <IconCopy size={11} />}
+                          {copiedQrFp ? 'Copied' : 'Copy'}
+                        </button>
+                      </div>
+                    )}
+
+                    <span className="ib-subtle" style={{ textAlign: 'center' }}>
+                      Stays open until a device scans and pairs (or press Esc).
+                    </span>
+                  </div>
+                </>
+              )}
+            </div>
+          ) : !expanded ? (
             <>
               <CompactPill
                 media={media}
@@ -472,6 +658,7 @@ export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps 
                         bridge ? bridge.openNotesFolder() : Promise.resolve()
                       }
                       onToggleFullscreenHide={toggleFullscreenHide}
+                      onOpenQrModal={openQrModal}
                     />
                   )}
                 </motion.div>
