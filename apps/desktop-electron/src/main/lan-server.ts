@@ -858,6 +858,8 @@ export class LanServer {
       parsed.data.deviceType,
       'right',
     );
+    // Revoke any stale WebSocket session if this device re-paired in place.
+    this.disconnectDevice(device.id);
     this.onDevicePaired?.(device);
 
     await sendJson(req, res, 200, {

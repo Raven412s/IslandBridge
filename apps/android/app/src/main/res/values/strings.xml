@@ -34,6 +34,13 @@
     <string name="pairing_scanner_title">QR Scanner</string>
     <string name="pairing_scanner_paused">Scanner paused</string>
     <string name="pairing_scanner_hint">Point at IslandBridge Desktop QR</string>
+    <string name="pairing_scanner_off_body">Camera stays off until you tap Start Scanner to save battery and privacy.</string>
+    <string name="pairing_start_scanner">Start Camera Scanner</string>
+    <string name="pairing_stop_scanner">Stop Camera</string>
+    <string name="pairing_already_paired_title">Already Paired</string>
+    <string name="pairing_already_paired_body">This tablet is already paired with %1$s. Unpair first if you want to connect to a different laptop.</string>
+    <string name="pairing_go_to_send">Go to Send</string>
+    <string name="pairing_unpair_to_repair">Unpair to Pair Again</string>
     <string name="pairing_camera_unavailable">Camera unavailable on this device. Use manual pairing.</string>
     <string name="pairing_manual_title">Manual Pairing</string>
     <string name="pairing_hosts_label">Laptop IP(s), comma-separated</string>

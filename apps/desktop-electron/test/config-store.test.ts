@@ -192,4 +192,22 @@ describe('ConfigStore & AppPaths', () => {
     expect(reloaded.getConfig().fullscreenHide).toBe(false);
     expect(reloaded.verifyToken(token)?.id).toBe(device.id);
   });
+
+  it('replaces duplicate device name/type entries in place and rotates the token', async () => {
+    const store = new ConfigStore(configPath);
+    await store.load();
+
+    const first = await store.addPairedDevice('Samsung SM-X115', 'tablet', 'left');
+    const second = await store.addPairedDevice('samsung sm-x115', 'tablet', 'right');
+
+    expect(store.getConfig().pairedDevices).toHaveLength(1);
+    expect(second.device.id).toBe(first.device.id);
+    expect(second.device.edge).toBe('left');
+    expect(store.verifyToken(first.token)).toBeNull();
+    expect(store.verifyToken(second.token)?.id).toBe(first.device.id);
+
+    // A different device type or name still pairs separately.
+    await store.addPairedDevice('Pixel 9', 'phone', 'right');
+    expect(store.getConfig().pairedDevices).toHaveLength(2);
+  });
 });

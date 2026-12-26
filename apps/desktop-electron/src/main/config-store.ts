@@ -171,13 +171,31 @@ export class ConfigStore {
 
     return this.mutate((draft) => {
       const token = crypto.randomBytes(32).toString('base64url');
+      const nowIso = new Date().toISOString();
+      const tokenHash = hashToken(token).toString('hex');
+      const existing = draft.pairedDevices.find(
+        (d) =>
+          d.type === validatedType &&
+          d.name.trim().toLowerCase() === trimmedName.toLowerCase(),
+      );
+
+      if (existing !== undefined) {
+        existing.name = trimmedName;
+        existing.pairedAt = nowIso;
+        existing.tokenHash = tokenHash;
+        return {
+          result: { device: toPublicDevice(existing), token },
+          changed: true,
+        };
+      }
+
       const stored: StoredPairedDevice = {
         id: crypto.randomUUID(),
         name: trimmedName,
         type: validatedType,
         edge: validatedEdge,
-        pairedAt: new Date().toISOString(),
-        tokenHash: hashToken(token).toString('hex'),
+        pairedAt: nowIso,
+        tokenHash,
       };
 
       draft.pairedDevices.push(stored);

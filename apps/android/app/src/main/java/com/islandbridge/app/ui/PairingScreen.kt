@@ -43,10 +43,10 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Laptop
 import androidx.compose.material.icons.rounded.QrCodeScanner
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.VideocamOff
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -61,6 +61,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -137,7 +138,8 @@ fun PairingScreen(
         )
     }
     var cameraDeniedOnce by rememberSaveable { mutableStateOf(false) }
-    var scannerPaused by remember { mutableStateOf(false) }
+    var scannerActive by remember { mutableStateOf(false) }
+    var showUnpairDialog by remember { mutableStateOf(false) }
     var isPairing by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -158,28 +160,44 @@ fun PairingScreen(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         cameraGranted = granted
-        if (!granted) {
+        if (granted) {
+            scannerActive = currentPairing == null
+        } else {
             cameraDeniedOnce = true
+            scannerActive = false
         }
     }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                cameraGranted = ContextCompat.checkSelfPermission(
-                    context,
-                    Manifest.permission.CAMERA,
-                ) == PackageManager.PERMISSION_GRANTED
-                vpnActive = VpnDetector.isVpnActive(context)
-                val latest = app.pairStore.getPairing()
-                currentPairing = latest
-                if (latest == null) {
-                    connectionState = ConnectionBadgeState.UNPAIRED
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    cameraGranted = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.CAMERA,
+                    ) == PackageManager.PERMISSION_GRANTED
+                    vpnActive = VpnDetector.isVpnActive(context)
+                    val latest = app.pairStore.getPairing()
+                    currentPairing = latest
+                    if (latest == null) {
+                        connectionState = ConnectionBadgeState.UNPAIRED
+                    } else {
+                        scannerActive = false
+                    }
                 }
+
+                Lifecycle.Event.ON_STOP -> {
+                    scannerActive = false
+                }
+
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        onDispose {
+            scannerActive = false
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
     }
 
     LaunchedEffect(currentPairing?.deviceId, currentPairing?.certFingerprintSha256) {
@@ -225,13 +243,13 @@ fun PairingScreen(
     }
 
     fun performPairing(payload: QrPayload) {
-        if (isPairing || retryAfterSeconds > 0L) return
+        if (currentPairing != null || isPairing || retryAfterSeconds > 0L) return
         pendingPreview = payload
         errorMessage = null
         successMessage = null
         statusMessage = context.getString(R.string.pairing_probing_status, payload.hostCandidates.first())
         isPairing = true
-        scannerPaused = true
+        scannerActive = false
 
         scope.launch {
             try {
@@ -343,7 +361,8 @@ fun PairingScreen(
     }
 
     fun handleQrRawText(rawText: String) {
-        if (isPairing || retryAfterSeconds > 0L) return
+        if (currentPairing != null || isPairing || retryAfterSeconds > 0L) return
+        scannerActive = false
         when (val result = Formatters.parseAndValidateQrPayload(rawText)) {
             is QrParseResult.Invalid -> {
                 errorMessage = result.message
@@ -409,7 +428,11 @@ fun PairingScreen(
             }
 
             currentPairing?.let { paired ->
-                PairedSummaryCard(paired)
+                PairedSummaryCard(
+                    record = paired,
+                    onGoToSend = onPaired,
+                    onRequestUnpair = { showUnpairDialog = true },
+                )
             }
 
             if (retryAfterSeconds > 0L) {
@@ -472,151 +495,184 @@ fun PairingScreen(
                 )
             }
 
-            pendingPreview?.let { preview ->
-                val grouped = Formatters.formatFingerprintGroupedOrNull(preview.certFingerprintSha256)
-                if (grouped != null) {
-                    FingerprintPreviewCard(
-                        laptopName = preview.laptopName,
-                        hostsSummary = "${preview.hostCandidates.joinToString(", ")}:${preview.port}",
-                        multilineFingerprint = Formatters.formatFingerprintMultiline(preview.certFingerprintSha256),
-                    )
-                }
-            }
-
-            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-                val twoColumns = maxWidth >= 760.dp
-                if (twoColumns) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(16.dp),
-                        verticalAlignment = Alignment.Top,
-                    ) {
-                        QrScannerCard(
-                            cameraGranted = cameraGranted,
-                            cameraDeniedOnce = cameraDeniedOnce,
-                            scannerPaused = scannerPaused || isPairing || retryAfterSeconds > 0L,
-                            resetSignal = scannerResetSignal,
-                            onRequestPermission = { cameraPermissionLauncher.launch(Manifest.permission.CAMERA) },
-                            onOpenAppSettings = { openAppDetails(context) },
-                            onQrDetected = ::handleQrRawText,
-                            onResumeScan = {
-                                errorMessage = null
-                                scannerPaused = false
-                                scannerResetSignal++
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
-                        ManualPairingCard(
-                            hostsInput = hostsInput,
-                            onHostsChange = { hostsInput = it },
-                            portInput = portInput,
-                            onPortChange = { portInput = it.filter { ch -> ch.isDigit() }.take(5) },
-                            pinInput = pinInput,
-                            onPinChange = { pinInput = it.filter { ch -> ch.isDigit() }.take(6) },
-                            fingerprintInput = fingerprintInput,
-                            onFingerprintChange = {
-                                fingerprintInput = it
-                                fingerprintConfirmed = false
-                            },
-                            laptopNameInput = laptopNameInput,
-                            onLaptopNameChange = { laptopNameInput = it },
-                            fingerprintConfirmed = fingerprintConfirmed,
-                            onFingerprintConfirmedChange = { fingerprintConfirmed = it },
-                            isBusy = isPairing,
-                            retryAfterSeconds = retryAfterSeconds,
-                            onSubmit = {
-                                val parsedPort = Formatters.normalizePortInput(portInput)
-                                if (parsedPort == null) {
-                                    errorMessage = context.getString(R.string.pairing_error_invalid_port)
-                                    return@ManualPairingCard
-                                }
-                                val validation = Formatters.validatePairingInput(
-                                    hostCandidates = Formatters.parseHostCandidatesInput(hostsInput),
-                                    port = parsedPort,
-                                    pin = pinInput,
-                                    fingerprintRaw = fingerprintInput,
-                                    laptopName = laptopNameInput,
-                                    requireLaptopName = false,
-                                )
-                                when (validation) {
-                                    is QrParseResult.Invalid -> {
-                                        errorMessage = validation.message
-                                        successMessage = null
-                                    }
-
-                                    is QrParseResult.Valid -> performPairing(validation.payload)
-                                }
-                            },
-                            modifier = Modifier.weight(1f),
+            if (currentPairing == null) {
+                pendingPreview?.let { preview ->
+                    val grouped = Formatters.formatFingerprintGroupedOrNull(preview.certFingerprintSha256)
+                    if (grouped != null) {
+                        FingerprintPreviewCard(
+                            laptopName = preview.laptopName,
+                            hostsSummary = "${preview.hostCandidates.joinToString(", ")}:${preview.port}",
+                            multilineFingerprint = Formatters.formatFingerprintMultiline(preview.certFingerprintSha256),
                         )
                     }
-                } else {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
-                    ) {
-                        QrScannerCard(
-                            cameraGranted = cameraGranted,
-                            cameraDeniedOnce = cameraDeniedOnce,
-                            scannerPaused = scannerPaused || isPairing || retryAfterSeconds > 0L,
-                            resetSignal = scannerResetSignal,
-                            onRequestPermission = { cameraPermissionLauncher.launch(Manifest.permission.CAMERA) },
-                            onOpenAppSettings = { openAppDetails(context) },
-                            onQrDetected = ::handleQrRawText,
-                            onResumeScan = {
-                                errorMessage = null
-                                scannerPaused = false
-                                scannerResetSignal++
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        ManualPairingCard(
-                            hostsInput = hostsInput,
-                            onHostsChange = { hostsInput = it },
-                            portInput = portInput,
-                            onPortChange = { portInput = it.filter { ch -> ch.isDigit() }.take(5) },
-                            pinInput = pinInput,
-                            onPinChange = { pinInput = it.filter { ch -> ch.isDigit() }.take(6) },
-                            fingerprintInput = fingerprintInput,
-                            onFingerprintChange = {
-                                fingerprintInput = it
-                                fingerprintConfirmed = false
-                            },
-                            laptopNameInput = laptopNameInput,
-                            onLaptopNameChange = { laptopNameInput = it },
-                            fingerprintConfirmed = fingerprintConfirmed,
-                            onFingerprintConfirmedChange = { fingerprintConfirmed = it },
-                            isBusy = isPairing,
-                            retryAfterSeconds = retryAfterSeconds,
-                            onSubmit = {
-                                val parsedPort = Formatters.normalizePortInput(portInput)
-                                if (parsedPort == null) {
-                                    errorMessage = context.getString(R.string.pairing_error_invalid_port)
-                                    return@ManualPairingCard
-                                }
-                                val validation = Formatters.validatePairingInput(
-                                    hostCandidates = Formatters.parseHostCandidatesInput(hostsInput),
-                                    port = parsedPort,
-                                    pin = pinInput,
-                                    fingerprintRaw = fingerprintInput,
-                                    laptopName = laptopNameInput,
-                                    requireLaptopName = false,
-                                )
-                                when (validation) {
-                                    is QrParseResult.Invalid -> {
-                                        errorMessage = validation.message
-                                        successMessage = null
-                                    }
+                }
 
-                                    is QrParseResult.Valid -> performPairing(validation.payload)
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
+                val startScannerAction = {
+                    errorMessage = null
+                    if (cameraGranted) {
+                        scannerResetSignal++
+                        scannerActive = true
+                    } else {
+                        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                    }
+                }
+                val stopScannerAction = {
+                    scannerActive = false
+                }
+                val manualSubmitAction = {
+                    val parsedPort = Formatters.normalizePortInput(portInput)
+                    if (parsedPort == null) {
+                        errorMessage = context.getString(R.string.pairing_error_invalid_port)
+                    } else {
+                        val validation = Formatters.validatePairingInput(
+                            hostCandidates = Formatters.parseHostCandidatesInput(hostsInput),
+                            port = parsedPort,
+                            pin = pinInput,
+                            fingerprintRaw = fingerprintInput,
+                            laptopName = laptopNameInput,
+                            requireLaptopName = false,
                         )
+                        when (validation) {
+                            is QrParseResult.Invalid -> {
+                                errorMessage = validation.message
+                                successMessage = null
+                            }
+
+                            is QrParseResult.Valid -> performPairing(validation.payload)
+                        }
+                    }
+                }
+
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                    val twoColumns = maxWidth >= 760.dp
+                    if (twoColumns) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            QrScannerCard(
+                                cameraGranted = cameraGranted,
+                                cameraDeniedOnce = cameraDeniedOnce,
+                                scannerActive = scannerActive && !isPairing && retryAfterSeconds == 0L,
+                                resetSignal = scannerResetSignal,
+                                onRequestPermission = { cameraPermissionLauncher.launch(Manifest.permission.CAMERA) },
+                                onOpenAppSettings = { openAppDetails(context) },
+                                onQrDetected = ::handleQrRawText,
+                                onStartScan = startScannerAction,
+                                onStopScan = stopScannerAction,
+                                modifier = Modifier.weight(1f),
+                            )
+                            ManualPairingCard(
+                                hostsInput = hostsInput,
+                                onHostsChange = { hostsInput = it },
+                                portInput = portInput,
+                                onPortChange = { portInput = it.filter { ch -> ch.isDigit() }.take(5) },
+                                pinInput = pinInput,
+                                onPinChange = { pinInput = it.filter { ch -> ch.isDigit() }.take(6) },
+                                fingerprintInput = fingerprintInput,
+                                onFingerprintChange = {
+                                    fingerprintInput = it
+                                    fingerprintConfirmed = false
+                                },
+                                laptopNameInput = laptopNameInput,
+                                onLaptopNameChange = { laptopNameInput = it },
+                                fingerprintConfirmed = fingerprintConfirmed,
+                                onFingerprintConfirmedChange = { fingerprintConfirmed = it },
+                                isBusy = isPairing,
+                                retryAfterSeconds = retryAfterSeconds,
+                                onSubmit = manualSubmitAction,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    } else {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                        ) {
+                            QrScannerCard(
+                                cameraGranted = cameraGranted,
+                                cameraDeniedOnce = cameraDeniedOnce,
+                                scannerActive = scannerActive && !isPairing && retryAfterSeconds == 0L,
+                                resetSignal = scannerResetSignal,
+                                onRequestPermission = { cameraPermissionLauncher.launch(Manifest.permission.CAMERA) },
+                                onOpenAppSettings = { openAppDetails(context) },
+                                onQrDetected = ::handleQrRawText,
+                                onStartScan = startScannerAction,
+                                onStopScan = stopScannerAction,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            ManualPairingCard(
+                                hostsInput = hostsInput,
+                                onHostsChange = { hostsInput = it },
+                                portInput = portInput,
+                                onPortChange = { portInput = it.filter { ch -> ch.isDigit() }.take(5) },
+                                pinInput = pinInput,
+                                onPinChange = { pinInput = it.filter { ch -> ch.isDigit() }.take(6) },
+                                fingerprintInput = fingerprintInput,
+                                onFingerprintChange = {
+                                    fingerprintInput = it
+                                    fingerprintConfirmed = false
+                                },
+                                laptopNameInput = laptopNameInput,
+                                onLaptopNameChange = { laptopNameInput = it },
+                                fingerprintConfirmed = fingerprintConfirmed,
+                                onFingerprintConfirmedChange = { fingerprintConfirmed = it },
+                                isBusy = isPairing,
+                                retryAfterSeconds = retryAfterSeconds,
+                                onSubmit = manualSubmitAction,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                     }
                 }
             }
         }
+    }
+
+    if (showUnpairDialog) {
+        AlertDialog(
+            onDismissRequest = { showUnpairDialog = false },
+            containerColor = IslandColors.SurfaceCard,
+            titleContentColor = IslandColors.TextPrimary,
+            textContentColor = IslandColors.TextSecondary,
+            title = { Text(stringResource(R.string.settings_unpair_title)) },
+            text = { Text(stringResource(R.string.settings_unpair_body)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showUnpairDialog = false
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                app.pairStore.clear()
+                            }
+                            app.notifyPairingChanged()
+                            scannerActive = false
+                            pendingPreview = null
+                            successMessage = null
+                            errorMessage = null
+                            pinInput = ""
+                            fingerprintConfirmed = false
+                            currentPairing = null
+                            connectionState = ConnectionBadgeState.UNPAIRED
+                        }
+                    },
+                ) {
+                    Text(
+                        text = stringResource(R.string.action_unpair),
+                        color = IslandColors.Error,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUnpairDialog = false }) {
+                    Text(
+                        text = stringResource(R.string.action_cancel),
+                        color = IslandColors.TextSecondary,
+                    )
+                }
+            },
+        )
     }
 }
 
@@ -650,7 +706,11 @@ private fun ConnectionBadge(state: ConnectionBadgeState) {
 }
 
 @Composable
-private fun PairedSummaryCard(record: PairingRecord) {
+private fun PairedSummaryCard(
+    record: PairingRecord,
+    onGoToSend: () -> Unit,
+    onRequestUnpair: () -> Unit,
+) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
@@ -659,7 +719,7 @@ private fun PairedSummaryCard(record: PairingRecord) {
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -671,6 +731,11 @@ private fun PairedSummaryCard(record: PairingRecord) {
                     tint = IslandColors.Accent,
                 )
                 Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.pairing_already_paired_title),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = IslandColors.Success,
+                    )
                     Text(
                         text = record.laptopName,
                         style = MaterialTheme.typography.titleMedium,
@@ -685,6 +750,11 @@ private fun PairedSummaryCard(record: PairingRecord) {
                 }
             }
             Text(
+                text = stringResource(R.string.pairing_already_paired_body, record.laptopName),
+                style = MaterialTheme.typography.bodySmall,
+                color = IslandColors.TextSecondary,
+            )
+            Text(
                 text = stringResource(
                     R.string.pairing_pinned_prefix,
                     Formatters.formatFingerprintShort(record.certFingerprintSha256),
@@ -693,6 +763,26 @@ private fun PairedSummaryCard(record: PairingRecord) {
                 fontFamily = FontFamily.Monospace,
                 color = IslandColors.TextSecondary,
             )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Button(
+                    onClick = onGoToSend,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = IslandColors.Accent,
+                        contentColor = IslandColors.OnAccent,
+                    ),
+                ) {
+                    Text(stringResource(R.string.pairing_go_to_send))
+                }
+                OutlinedButton(onClick = onRequestUnpair) {
+                    Text(
+                        text = stringResource(R.string.pairing_unpair_to_repair),
+                        color = IslandColors.Error,
+                    )
+                }
+            }
         }
     }
 }
@@ -749,12 +839,13 @@ private fun FingerprintPreviewCard(
 private fun QrScannerCard(
     cameraGranted: Boolean,
     cameraDeniedOnce: Boolean,
-    scannerPaused: Boolean,
+    scannerActive: Boolean,
     resetSignal: Long,
     onRequestPermission: () -> Unit,
     onOpenAppSettings: () -> Unit,
     onQrDetected: (String) -> Unit,
-    onResumeScan: () -> Unit,
+    onStartScan: () -> Unit,
+    onStopScan: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Card(
@@ -822,9 +913,46 @@ private fun QrScannerCard(
                         }
                     }
                 }
+            } else if (!scannerActive) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(IslandColors.SurfaceInset)
+                        .padding(20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.VideocamOff,
+                        contentDescription = null,
+                        tint = IslandColors.TextSecondary,
+                        modifier = Modifier.size(36.dp),
+                    )
+                    Text(
+                        text = stringResource(R.string.pairing_scanner_off_body),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = IslandColors.TextSecondary,
+                    )
+                    Button(
+                        onClick = onStartScan,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = IslandColors.Accent,
+                            contentColor = IslandColors.OnAccent,
+                        ),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.QrCodeScanner,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(stringResource(R.string.pairing_start_scanner))
+                    }
+                }
             } else {
                 CameraQrPreview(
-                    paused = scannerPaused,
+                    paused = false,
                     resetSignal = resetSignal,
                     onQrDetected = onQrDetected,
                     modifier = Modifier
@@ -838,24 +966,18 @@ private fun QrScannerCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
-                        text = if (scannerPaused) {
-                            stringResource(R.string.pairing_scanner_paused)
-                        } else {
-                            stringResource(R.string.pairing_scanner_hint)
-                        },
+                        text = stringResource(R.string.pairing_scanner_hint),
                         style = MaterialTheme.typography.bodySmall,
                         color = IslandColors.TextSecondary,
                     )
-                    if (scannerPaused) {
-                        OutlinedButton(onClick = onResumeScan) {
-                            Icon(
-                                imageVector = Icons.Rounded.Refresh,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(stringResource(R.string.action_rescan))
-                        }
+                    OutlinedButton(onClick = onStopScan) {
+                        Icon(
+                            imageVector = Icons.Rounded.VideocamOff,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(stringResource(R.string.pairing_stop_scanner))
                     }
                 }
             }
