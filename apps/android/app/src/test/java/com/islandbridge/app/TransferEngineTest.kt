@@ -49,6 +49,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
+import java.io.EOFException
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
@@ -849,6 +850,154 @@ class TransferEngineTest {
         }
         assertEquals(0L, snapshotter.computeTotalSnapshotBytes())
         assertFalse(File(queueRoot, "tx-err").exists())
+    }
+
+    @Test
+    fun serverWsCancelledMarksFailedClearsSnapshotPathAndIsNotPickedUpAgain() = runBlocking {
+        val snap = createSnapshotFile("tx-ws-cancel", "f1", "cancel-me".toByteArray(Charsets.UTF_8))
+        val activeWs = AtomicReference<WebSocket?>(null)
+        val offerSeen = AtomicBoolean(false)
+        val stateChanges = CopyOnWriteArrayList<TransferState>()
+        val failedReasons = CopyOnWriteArrayList<String>()
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when {
+                    request.path?.startsWith("/ws") == true -> {
+                        MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                            override fun onOpen(webSocket: WebSocket, response: Response) {
+                                activeWs.set(webSocket)
+                                if (offerSeen.get()) {
+                                    webSocket.send("""{"type":"status","transferId":"tx-ws-cancel","status":"CANCELLED"}""")
+                                }
+                            }
+
+                            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                                webSocket.close(code, reason)
+                            }
+                        })
+                    }
+
+                    request.method == "POST" && request.path == "/api/transfers/offer" -> {
+                        offerSeen.set(true)
+                        activeWs.get()?.send("""{"type":"status","transferId":"tx-ws-cancel","status":"CANCELLED"}""")
+                        MockResponse()
+                            .setResponseCode(201)
+                            .setBody("""{"transferId":"tx-ws-cancel","status":"WAITING_DEST"}""")
+                    }
+
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val repo = InMemoryQueueRepository(
+            buildTransfer(
+                "tx-ws-cancel",
+                listOf(
+                    TransferFileEntity(
+                        transferId = "tx-ws-cancel",
+                        fileId = "f1",
+                        relativePath = "gone.txt",
+                        mimeType = "text/plain",
+                        sizeBytes = 9L,
+                        snapshotPath = snap.absolutePath,
+                    ),
+                ),
+            ),
+        )
+        val engine = TransferEngine(
+            repo = repo,
+            snapshotter = unlimitedSnapshotter(),
+            connector = onlineConnector(),
+            openInput = { File(it.snapshotPath!!).inputStream() },
+            pollIntervalMs = 5_000L,
+            callbacks = object : TransferCallbacks {
+                override fun onStateChanged(transferId: String, state: TransferState) {
+                    if (transferId == "tx-ws-cancel") stateChanges.add(state)
+                }
+
+                override fun onFailed(transferId: String, reason: String) {
+                    failedReasons.add("$transferId:$reason")
+                }
+            },
+        )
+
+        val outcome = engine.processNextPending()
+        assertEquals(TransferRunOutcome.FAILED("tx-ws-cancel", "Cancelled"), outcome)
+        val saved = repo.getById("tx-ws-cancel")!!
+        assertEquals(TransferState.FAILED, saved.transfer.state)
+        assertEquals("Cancelled", saved.transfer.errorMessage)
+        assertNull(saved.files.first().snapshotPath)
+        assertFalse("Snapshot must be deleted on WS CANCELLED", snap.exists())
+        assertTrue(stateChanges.contains(TransferState.FAILED))
+        assertEquals(listOf("tx-ws-cancel:Cancelled"), failedReasons)
+        assertEquals(TransferRunOutcome.IDLE, engine.processNextPending())
+    }
+
+    @Test
+    fun putChunkEofExceptionStaysQueuedOfflineAndPreservesSnapshots() = runTest {
+        val payload = "network-eof-data".toByteArray(Charsets.UTF_8)
+        val snap = createSnapshotFile("tx-eof", "f1", payload)
+        val putAttempts = AtomicInteger(0)
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when {
+                    request.path?.startsWith("/ws") == true -> MockResponse().setResponseCode(404)
+                    request.method == "POST" && request.path == "/api/transfers/offer" ->
+                        MockResponse().setResponseCode(201).setBody("""{"transferId":"tx-eof","status":"ACCEPTED"}""")
+
+                    request.method == "HEAD" && request.path == "/api/transfers/tx-eof/files/f1" ->
+                        MockResponse().setResponseCode(404)
+
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val eofClient = TlsPinning.buildPinnedClient(host.fingerprintSha256).newBuilder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                if (req.method == "PUT" && req.url.encodedPath == "/api/transfers/tx-eof/files/f1") {
+                    putAttempts.incrementAndGet()
+                    throw EOFException("unexpected end of stream")
+                }
+                chain.proceed(req)
+            }
+            .build()
+        val eofApi = IslandApiClient(eofClient, "https://127.0.0.1:${server.port}") { "tok-test" }
+
+        val repo = InMemoryQueueRepository(
+            buildTransfer(
+                "tx-eof",
+                listOf(
+                    TransferFileEntity(
+                        transferId = "tx-eof",
+                        fileId = "f1",
+                        relativePath = "video.mp4",
+                        mimeType = "video/mp4",
+                        sizeBytes = payload.size.toLong(),
+                        snapshotPath = snap.absolutePath,
+                    ),
+                ),
+            ),
+        )
+        val engine = TransferEngine(
+            repo = repo,
+            snapshotter = unlimitedSnapshotter(),
+            connector = object : TransferHostConnector {
+                override suspend fun connect(): Pair<IslandApiClient, DiscoveredHost> = eofApi to host
+            },
+            openInput = { File(it.snapshotPath!!).inputStream() },
+        )
+
+        val outcome = engine.runTransfer("tx-eof")
+        assertTrue("Expected OFFLINE on transport EOFException, got $outcome", outcome is TransferRunOutcome.OFFLINE)
+        assertEquals(4, putAttempts.get())
+        assertEquals(TransferState.QUEUED, repo.getById("tx-eof")!!.transfer.state)
+        assertTrue("Snapshot must be preserved on transport EOFException", snap.exists())
+        assertEquals(snap.absolutePath, repo.getById("tx-eof")!!.files.first().snapshotPath)
     }
 
     private class InMemoryStorage : KeyValueStorage {

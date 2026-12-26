@@ -392,7 +392,14 @@ class TransferEngine(
                     val uploadError = try {
                         openInput(file).use { input ->
                             if (startOffset > 0L) {
-                                StreamingHasher.updateRange(digest, input, startOffset)
+                                try {
+                                    StreamingHasher.updateRange(digest, input, startOffset)
+                                } catch (e: EOFException) {
+                                    throw SourceEofException(
+                                        e.message ?: "Unexpected EOF for ${file.relativePath} before offset $startOffset",
+                                        e,
+                                    )
+                                }
                             }
                             while (offset < file.sizeBytes) {
                                 val control = checkControlState(transferId, signalBox)
@@ -402,7 +409,7 @@ class TransferEngine(
                                 val targetBytes = minOf(buffer.size.toLong(), file.sizeBytes - offset).toInt()
                                 val filled = readFullyUpTo(input, buffer, targetBytes)
                                 if (filled == 0) {
-                                    throw EOFException(
+                                    throw SourceEofException(
                                         "Unexpected EOF for ${file.relativePath} at offset $offset of ${file.sizeBytes}",
                                     )
                                 }
@@ -442,16 +449,16 @@ class TransferEngine(
                         throw e
                     } catch (e: ControlInterruptedException) {
                         return outcomeForControl(transferId, e.state, signalBox)
-                    } catch (e: ApiException) {
+                    } catch (e: SourceEofException) {
                         e
-                    } catch (e: EOFException) {
+                    } catch (e: ApiException) {
                         e
                     } catch (e: IOException) {
                         e
                     }
 
                     if (uploadError != null) {
-                        return if (uploadError is EOFException) {
+                        return if (uploadError is SourceEofException) {
                             failTransfer(transferId, uploadError.message ?: "Unexpected EOF", deleteSnapshots = false)
                         } else {
                             handleTransportOrApiError(transferId, uploadError)
@@ -703,6 +710,9 @@ class TransferEngine(
     }
 
     private suspend fun handleCancelled(transferId: String): TransferRunOutcome {
+        if (transferId !in cancelledIds && repo.getById(transferId) != null) {
+            return failTransfer(transferId, "Cancelled", deleteSnapshots = true)
+        }
         snapshotter.deleteTransferSnapshots(transferId)
         return TransferRunOutcome.FAILED(transferId, "Cancelled")
     }
@@ -763,6 +773,8 @@ class TransferEngine(
     }
 
     private class ControlInterruptedException(val state: ControlState) : RuntimeException()
+
+    private class SourceEofException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
     private sealed class WaitSignal {
         data object Accepted : WaitSignal()
