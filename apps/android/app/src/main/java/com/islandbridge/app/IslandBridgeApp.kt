@@ -36,6 +36,7 @@ class IslandBridgeApp : Application() {
 
     private val transferMutex = Mutex()
     private val edgeListeners = CopyOnWriteArraySet<(DeviceEdge) -> Unit>()
+    private val edgeBandListeners = CopyOnWriteArraySet<() -> Unit>()
 
     @Volatile
     var activeTransferId: String? = null
@@ -110,9 +111,7 @@ class IslandBridgeApp : Application() {
         }
 
         override fun onEdgeUpdated(edge: DeviceEdge) {
-            for (listener in edgeListeners) {
-                listener(edge)
-            }
+            notifyEdgeUpdated(edge)
         }
     }
 
@@ -162,6 +161,27 @@ class IslandBridgeApp : Application() {
 
     fun removeEdgeListener(listener: (DeviceEdge) -> Unit) {
         edgeListeners.remove(listener)
+    }
+
+    fun notifyEdgeUpdated(edge: DeviceEdge) {
+        for (listener in edgeListeners) {
+            listener(edge)
+        }
+    }
+
+    fun addEdgeBandListener(listener: () -> Unit): () -> Unit {
+        edgeBandListeners.add(listener)
+        return { edgeBandListeners.remove(listener) }
+    }
+
+    fun removeEdgeBandListener(listener: () -> Unit) {
+        edgeBandListeners.remove(listener)
+    }
+
+    fun notifyEdgeBandChanged() {
+        for (listener in edgeBandListeners) {
+            listener()
+        }
     }
 
     internal suspend fun clearPendingRetryGates(resetRetryCount: Boolean) {

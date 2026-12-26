@@ -3,4 +3,32 @@
     <string name="app_name">IslandBridge</string>
     <string name="accessibility_service_label">IslandBridge Edge Drop Zone</string>
     <string name="accessibility_service_description">Displays a compact glowing edge strip on the side opposite your laptop so you can drag photos, videos, and files directly to your PC without interfering with gesture navigation.</string>
+
+    <string name="tab_queue">Queue</string>
+    <string name="tab_pair">Pair</string>
+    <string name="tab_settings">Settings</string>
+
+    <string name="pairing_title">Pair with Laptop</string>
+    <string name="pairing_subtitle">Scan the QR code in IslandBridge Desktop to pin your laptop certificate and connect over local Wi-Fi or hotspot.</string>
+    <string name="pairing_camera_rationale">Camera access is used solely on-device to scan the IslandBridge QR code with ZXing. You can always enter pairing details manually instead.</string>
+    <string name="pairing_grant_camera">Allow Camera</string>
+    <string name="pairing_manual_title">Manual Pairing</string>
+    <string name="pairing_fingerprint_confirm">I verified this SHA-256 fingerprint matches IslandBridge Desktop</string>
+
+    <string name="queue_title">Transfer Queue</string>
+    <string name="queue_clear_completed">Clear Completed</string>
+    <string name="queue_empty_title">No transfers yet</string>
+    <string name="queue_empty_body">Use the Android Share Sheet in Gallery or Files to send photos, videos, and documents straight to your laptop. The built-in Companion Browser is coming next.</string>
+
+    <string name="settings_title">Settings</string>
+    <string name="settings_vpn_title">VPN connection detected</string>
+    <string name="settings_vpn_body">VPNs can block local network discovery and direct LAN transfers to your laptop. Consider disabling your VPN or enabling local LAN bypass while transferring.</string>
+    <string name="settings_restricted_title">Android 15 Overlay Setup</string>
+    <string name="settings_open_app_info">Open App Info</string>
+    <string name="settings_open_accessibility">Open Accessibility Settings</string>
+    <string name="settings_battery_title">Background Transfers</string>
+    <string name="settings_battery_exempt_action">Allow Unrestricted</string>
+    <string name="settings_edge_band_title">Edge Drop Zone Placement</string>
+    <string name="settings_unpair_title">Unpair Laptop?</string>
+    <string name="settings_unpair_body">This removes the saved laptop token and pinned TLS certificate from this tablet. You will need to scan a new QR code to send files again.</string>
 </resources>
