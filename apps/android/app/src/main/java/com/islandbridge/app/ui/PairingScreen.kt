@@ -124,6 +124,7 @@ fun PairingScreen(
     val scope = rememberCoroutineScope()
 
     var currentPairing by remember { mutableStateOf(app.pairStore.getPairing()) }
+    var skipNextAutoCheckKey by remember { mutableStateOf<String?>(null) }
     var connectionState by remember {
         mutableStateOf(
             if (currentPairing != null) ConnectionBadgeState.CHECKING else ConnectionBadgeState.UNPAIRED,
@@ -184,7 +185,14 @@ fun PairingScreen(
     LaunchedEffect(currentPairing?.deviceId, currentPairing?.certFingerprintSha256) {
         val record = currentPairing
         if (record == null) {
+            skipNextAutoCheckKey = null
             connectionState = ConnectionBadgeState.UNPAIRED
+            return@LaunchedEffect
+        }
+        val key = pairingKey(record)
+        if (skipNextAutoCheckKey == key) {
+            skipNextAutoCheckKey = null
+            connectionState = ConnectionBadgeState.CONNECTED
             return@LaunchedEffect
         }
         connectionState = ConnectionBadgeState.CHECKING
@@ -221,7 +229,7 @@ fun PairingScreen(
         pendingPreview = payload
         errorMessage = null
         successMessage = null
-        statusMessage = "Probing ${payload.hostCandidates.first()} over pinned TLS..."
+        statusMessage = context.getString(R.string.pairing_probing_status, payload.hostCandidates.first())
         isPairing = true
         scannerPaused = true
 
@@ -237,16 +245,21 @@ fun PairingScreen(
                 }
                 if (matched == null) {
                     val vpnHint = if (VpnDetector.isVpnActive(context)) {
-                        " A VPN is active and may be blocking LAN discovery."
+                        context.getString(R.string.pairing_error_vpn_hint)
                     } else {
                         ""
                     }
-                    errorMessage = "Could not reach laptop on ${payload.hostCandidates.joinToString(", ")}:${payload.port}.$vpnHint"
+                    errorMessage = context.getString(
+                        R.string.pairing_error_unreachable,
+                        payload.hostCandidates.joinToString(", "),
+                        payload.port,
+                        vpnHint,
+                    )
                     statusMessage = null
                     return@launch
                 }
 
-                statusMessage = "Completing pairing with ${matched.host}..."
+                statusMessage = context.getString(R.string.pairing_completing_status, matched.host)
                 val pairResponse = withContext(Dispatchers.IO) {
                     val client = IslandApiClient.forHost(
                         host = matched.host,
@@ -255,7 +268,7 @@ fun PairingScreen(
                     ) { null }
                     client.pair(
                         pin = payload.pairingPin,
-                        deviceName = tabletDeviceName(),
+                        deviceName = tabletDeviceName(context),
                         deviceType = "tablet",
                     )
                 }
@@ -278,10 +291,19 @@ fun PairingScreen(
                 withContext(Dispatchers.IO) {
                     app.pairStore.savePairing(record)
                 }
+                val previousKey = currentPairing?.let(::pairingKey)
+                val nextKey = pairingKey(record)
+                if (previousKey != nextKey) {
+                    skipNextAutoCheckKey = nextKey
+                }
                 app.notifyEdgeUpdated(record.assignedEdge)
                 currentPairing = record
                 connectionState = ConnectionBadgeState.CONNECTED
-                successMessage = "Paired with ${record.laptopName}. ${EdgeMirror.describeDirection(record.assignedEdge)}."
+                successMessage = context.getString(
+                    R.string.pairing_success_message,
+                    record.laptopName,
+                    EdgeMirror.describeDirection(record.assignedEdge),
+                )
                 statusMessage = null
                 pinInput = ""
                 onPaired()
@@ -291,7 +313,7 @@ fun PairingScreen(
                 statusMessage = null
                 when (e.statusCode) {
                     401 -> {
-                        errorMessage = "Invalid or expired pairing PIN. Refresh the QR code on IslandBridge Desktop and try again."
+                        errorMessage = context.getString(R.string.pairing_error_invalid_pin)
                     }
 
                     429 -> {
@@ -301,19 +323,19 @@ fun PairingScreen(
                     }
 
                     else -> {
-                        errorMessage = "Pairing failed (HTTP ${e.statusCode}): ${e.message}"
+                        errorMessage = context.getString(R.string.pairing_error_http, e.statusCode, e.message)
                     }
                 }
             } catch (_: CertificateException) {
                 statusMessage = null
-                errorMessage = "TLS certificate fingerprint mismatch. Connection was rejected."
+                errorMessage = context.getString(R.string.pairing_error_cert_mismatch)
             } catch (_: SSLException) {
                 statusMessage = null
-                errorMessage = "TLS handshake failed — verify the SHA-256 fingerprint matches your laptop."
+                errorMessage = context.getString(R.string.pairing_error_tls_handshake)
             } catch (e: Exception) {
                 statusMessage = null
                 errorMessage = e.message?.takeIf { it.isNotBlank() }
-                    ?: "Connection failed while pairing with laptop."
+                    ?: context.getString(R.string.pairing_error_generic)
             } finally {
                 isPairing = false
             }
@@ -393,8 +415,11 @@ fun PairingScreen(
             if (retryAfterSeconds > 0L) {
                 InlineBanner(
                     icon = Icons.Rounded.WarningAmber,
-                    title = "Rate limited by laptop",
-                    body = "Too many pairing attempts. Try again in ${Formatters.formatDurationSeconds(retryAfterSeconds)}.",
+                    title = stringResource(R.string.pairing_rate_limit_title),
+                    body = stringResource(
+                        R.string.pairing_rate_limit_body,
+                        Formatters.formatDurationSeconds(retryAfterSeconds),
+                    ),
                     accent = IslandColors.Warning,
                     container = IslandColors.WarningContainer,
                 )
@@ -430,7 +455,7 @@ fun PairingScreen(
             successMessage?.let { msg ->
                 InlineBanner(
                     icon = Icons.Rounded.CheckCircle,
-                    title = "Connected",
+                    title = stringResource(R.string.status_connected),
                     body = msg,
                     accent = IslandColors.Success,
                     container = IslandColors.SuccessContainer,
@@ -440,7 +465,7 @@ fun PairingScreen(
             errorMessage?.let { msg ->
                 InlineBanner(
                     icon = Icons.Rounded.ErrorOutline,
-                    title = "Pairing issue",
+                    title = stringResource(R.string.pairing_issue_title),
                     body = msg,
                     accent = IslandColors.Error,
                     container = IslandColors.ErrorContainer,
@@ -502,7 +527,7 @@ fun PairingScreen(
                             onSubmit = {
                                 val parsedPort = Formatters.normalizePortInput(portInput)
                                 if (parsedPort == null) {
-                                    errorMessage = "Port must be between 1 and 65535."
+                                    errorMessage = context.getString(R.string.pairing_error_invalid_port)
                                     return@ManualPairingCard
                                 }
                                 val validation = Formatters.validatePairingInput(
@@ -566,7 +591,7 @@ fun PairingScreen(
                             onSubmit = {
                                 val parsedPort = Formatters.normalizePortInput(portInput)
                                 if (parsedPort == null) {
-                                    errorMessage = "Port must be between 1 and 65535."
+                                    errorMessage = context.getString(R.string.pairing_error_invalid_port)
                                     return@ManualPairingCard
                                 }
                                 val validation = Formatters.validatePairingInput(
@@ -599,25 +624,25 @@ fun PairingScreen(
 private fun ConnectionBadge(state: ConnectionBadgeState) {
     when (state) {
         ConnectionBadgeState.CONNECTED -> StatusPill(
-            label = "Connected",
+            label = stringResource(R.string.status_connected),
             accentColor = IslandColors.Success,
             containerColor = IslandColors.SuccessContainer,
         )
 
         ConnectionBadgeState.CHECKING -> StatusPill(
-            label = "Checking…",
+            label = stringResource(R.string.status_checking),
             accentColor = IslandColors.Accent,
             containerColor = IslandColors.AccentContainer,
         )
 
         ConnectionBadgeState.OFFLINE -> StatusPill(
-            label = "Offline",
+            label = stringResource(R.string.status_offline),
             accentColor = IslandColors.Warning,
             containerColor = IslandColors.WarningContainer,
         )
 
         ConnectionBadgeState.UNPAIRED -> StatusPill(
-            label = "Not paired",
+            label = stringResource(R.string.status_not_paired),
             accentColor = IslandColors.TextSecondary,
             containerColor = IslandColors.SurfaceElevated,
         )
@@ -660,7 +685,10 @@ private fun PairedSummaryCard(record: PairingRecord) {
                 }
             }
             Text(
-                text = "Pinned SHA-256: ${Formatters.formatFingerprintShort(record.certFingerprintSha256)}",
+                text = stringResource(
+                    R.string.pairing_pinned_prefix,
+                    Formatters.formatFingerprintShort(record.certFingerprintSha256),
+                ),
                 style = MaterialTheme.typography.bodySmall,
                 fontFamily = FontFamily.Monospace,
                 color = IslandColors.TextSecondary,
@@ -696,7 +724,7 @@ private fun FingerprintPreviewCard(
                     modifier = Modifier.size(18.dp),
                 )
                 Text(
-                    text = "Pinned TLS Certificate • $laptopName",
+                    text = stringResource(R.string.pairing_pinned_cert_header, laptopName),
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
                     color = IslandColors.TextPrimary,
@@ -749,7 +777,7 @@ private fun QrScannerCard(
                     tint = IslandColors.Accent,
                 )
                 Text(
-                    text = "QR Scanner",
+                    text = stringResource(R.string.pairing_scanner_title),
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = IslandColors.TextPrimary,
@@ -789,7 +817,7 @@ private fun QrScannerCard(
                         }
                         if (cameraDeniedOnce) {
                             OutlinedButton(onClick = onOpenAppSettings) {
-                                Text("App Info")
+                                Text(stringResource(R.string.action_app_info))
                             }
                         }
                     }
@@ -811,9 +839,9 @@ private fun QrScannerCard(
                 ) {
                     Text(
                         text = if (scannerPaused) {
-                            "Scanner paused"
+                            stringResource(R.string.pairing_scanner_paused)
                         } else {
-                            "Point at IslandBridge Desktop QR"
+                            stringResource(R.string.pairing_scanner_hint)
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = IslandColors.TextSecondary,
@@ -826,7 +854,7 @@ private fun QrScannerCard(
                                 modifier = Modifier.size(16.dp),
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Rescan")
+                            Text(stringResource(R.string.action_rescan))
                         }
                     }
                 }
@@ -925,7 +953,7 @@ private fun CameraQrPreview(
                     cameraError = null
                 } catch (e: Exception) {
                     cameraError = e.message?.takeIf { it.isNotBlank() }
-                        ?: "Camera unavailable on this device. Use manual pairing."
+                        ?: context.getString(R.string.pairing_camera_unavailable)
                 }
             },
             mainExecutor,
@@ -1057,8 +1085,8 @@ private fun ManualPairingCard(
             OutlinedTextField(
                 value = hostsInput,
                 onValueChange = onHostsChange,
-                label = { Text("Laptop IP(s), comma-separated") },
-                placeholder = { Text("192.168.1.42, 192.168.137.1") },
+                label = { Text(stringResource(R.string.pairing_hosts_label)) },
+                placeholder = { Text(stringResource(R.string.pairing_hosts_placeholder)) },
                 singleLine = true,
                 colors = fieldColors,
                 modifier = Modifier.fillMaxWidth(),
@@ -1071,7 +1099,7 @@ private fun ManualPairingCard(
                 OutlinedTextField(
                     value = portInput,
                     onValueChange = onPortChange,
-                    label = { Text("Port") },
+                    label = { Text(stringResource(R.string.pairing_port_label)) },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     colors = fieldColors,
@@ -1080,8 +1108,8 @@ private fun ManualPairingCard(
                 OutlinedTextField(
                     value = pinInput,
                     onValueChange = onPinChange,
-                    label = { Text("6-digit PIN") },
-                    placeholder = { Text("482910") },
+                    label = { Text(stringResource(R.string.pairing_pin_label)) },
+                    placeholder = { Text(stringResource(R.string.pairing_pin_placeholder)) },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     colors = fieldColors,
@@ -1092,7 +1120,7 @@ private fun ManualPairingCard(
             OutlinedTextField(
                 value = laptopNameInput,
                 onValueChange = onLaptopNameChange,
-                label = { Text("Laptop name (optional)") },
+                label = { Text(stringResource(R.string.pairing_laptop_name_label)) },
                 singleLine = true,
                 colors = fieldColors,
                 modifier = Modifier.fillMaxWidth(),
@@ -1101,8 +1129,8 @@ private fun ManualPairingCard(
             OutlinedTextField(
                 value = fingerprintInput,
                 onValueChange = onFingerprintChange,
-                label = { Text("TLS SHA-256 fingerprint (required)") },
-                placeholder = { Text("64 hex characters") },
+                label = { Text(stringResource(R.string.pairing_fingerprint_label)) },
+                placeholder = { Text(stringResource(R.string.pairing_fingerprint_placeholder)) },
                 isError = fingerprintInput.isNotBlank() && groupedPreview == null,
                 supportingText = {
                     if (groupedPreview != null) {
@@ -1113,7 +1141,7 @@ private fun ManualPairingCard(
                         )
                     } else {
                         Text(
-                            text = "Certificate pinning is required and cannot be skipped.",
+                            text = stringResource(R.string.pairing_fingerprint_required_helper),
                             color = if (fingerprintInput.isNotBlank()) IslandColors.Error else IslandColors.TextMuted,
                         )
                     }
@@ -1162,15 +1190,20 @@ private fun ManualPairingCard(
                             color = IslandColors.OnAccent,
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Pairing…")
+                        Text(stringResource(R.string.pairing_in_progress))
                     }
 
                     retryAfterSeconds > 0L -> {
-                        Text("Wait ${Formatters.formatDurationSeconds(retryAfterSeconds)}")
+                        Text(
+                            stringResource(
+                                R.string.pairing_wait_countdown,
+                                Formatters.formatDurationSeconds(retryAfterSeconds),
+                            ),
+                        )
                     }
 
                     else -> {
-                        Text("Pin Fingerprint & Pair")
+                        Text(stringResource(R.string.pairing_submit_action))
                     }
                 }
             }
@@ -1221,11 +1254,14 @@ internal fun InlineBanner(
     }
 }
 
-private fun tabletDeviceName(): String {
+private fun pairingKey(record: PairingRecord): String =
+    "${record.deviceId}:${record.certFingerprintSha256}"
+
+private fun tabletDeviceName(context: android.content.Context): String {
     val model = Build.MODEL?.trim().orEmpty()
     val manufacturer = Build.MANUFACTURER?.trim().orEmpty()
     return when {
-        model.isEmpty() && manufacturer.isEmpty() -> "Android Tablet"
+        model.isEmpty() && manufacturer.isEmpty() -> context.getString(R.string.pairing_default_device_name)
         model.startsWith(manufacturer, ignoreCase = true) -> model
         manufacturer.isEmpty() -> model
         else -> "$manufacturer $model"

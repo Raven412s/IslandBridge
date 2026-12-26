@@ -98,6 +98,21 @@ private const val EDGE_OVERLAY_SERVICE_CLASS = "com.islandbridge.app.overlay.Edg
 private const val MIN_BAND_FRACTION = 0.15f
 private const val MAX_BAND_FRACTION = 0.60f
 private const val REFERENCE_TABLET_HEIGHT_DP = 800f
+private const val SAFETY_ZONE_FRACTION = 0.35f
+
+internal fun doesEdgeBandOverlapSafetyZone(
+    sendingEdge: DeviceEdge,
+    centerFraction: Float,
+    heightDp: Int,
+    referenceHeightDp: Float = REFERENCE_TABLET_HEIGHT_DP,
+    safetyZoneFraction: Float = SAFETY_ZONE_FRACTION,
+): Boolean {
+    if (sendingEdge != DeviceEdge.LEFT && sendingEdge != DeviceEdge.RIGHT) return false
+    val bandHeightFraction = (heightDp.toFloat() / referenceHeightDp).coerceIn(0f, 1f)
+    val bandTopFraction = (centerFraction - bandHeightFraction / 2f).coerceIn(0f, 1f - bandHeightFraction)
+    val bandBottomFraction = bandTopFraction + bandHeightFraction
+    return bandBottomFraction > (1f - safetyZoneFraction)
+}
 
 private enum class CheckStatusKind {
     IDLE,
@@ -172,7 +187,7 @@ fun SettingsScreen(
     fun runConnectionCheck() {
         if (checkKind == CheckStatusKind.CHECKING) return
         checkKind = CheckStatusKind.CHECKING
-        checkMessage = "Checking pinned HTTPS connection…"
+        checkMessage = context.getString(R.string.settings_check_in_progress)
         scope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
@@ -183,26 +198,32 @@ fun SettingsScreen(
                 }
                 if (result == null) {
                     checkKind = CheckStatusKind.UNREACHABLE
-                    checkMessage = "Laptop is offline or unreachable on your current network."
+                    checkMessage = context.getString(R.string.settings_check_unreachable)
                 } else {
                     val (host, status) = result
                     app.notifyEdgeUpdated(status.assignedEdge)
                     pairing = app.pairStore.getPairing()
                     checkKind = CheckStatusKind.REACHABLE
-                    checkMessage = "Connected to ${status.laptopName} at ${host.host}:${host.port}."
+                    checkMessage = context.getString(
+                        R.string.settings_check_reachable,
+                        status.laptopName,
+                        host.host,
+                        host.port,
+                    )
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: ApiException) {
                 checkKind = CheckStatusKind.ERROR
                 checkMessage = if (e.statusCode == 401) {
-                    "Pairing token rejected (HTTP 401). Please re-pair with your laptop."
+                    context.getString(R.string.settings_check_auth_error)
                 } else {
-                    "Status check failed (HTTP ${e.statusCode}): ${e.message}"
+                    context.getString(R.string.settings_check_http_error, e.statusCode, e.message)
                 }
             } catch (e: Exception) {
                 checkKind = CheckStatusKind.ERROR
-                checkMessage = e.message?.takeIf { it.isNotBlank() } ?: "Connection check failed."
+                checkMessage = e.message?.takeIf { it.isNotBlank() }
+                    ?: context.getString(R.string.settings_check_failed)
             }
         }
     }
@@ -238,12 +259,12 @@ fun SettingsScreen(
                         contentColor = Color.White,
                     ),
                 ) {
-                    Text("Unpair")
+                    Text(stringResource(R.string.action_unpair))
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showUnpairDialog = false }) {
-                    Text("Cancel", color = IslandColors.TextSecondary)
+                    Text(stringResource(R.string.action_cancel), color = IslandColors.TextSecondary)
                 }
             },
         )
@@ -298,13 +319,13 @@ fun SettingsScreen(
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Transfer notifications disabled",
+                                text = stringResource(R.string.settings_notifications_title),
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.SemiBold,
                                 color = IslandColors.TextPrimary,
                             )
                             Text(
-                                text = "Enable notifications to see live upload progress and retry alerts.",
+                                text = stringResource(R.string.settings_notifications_body),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = IslandColors.TextSecondary,
                             )
@@ -314,7 +335,7 @@ fun SettingsScreen(
                                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                             },
                         ) {
-                            Text("Allow", color = IslandColors.Accent)
+                            Text(stringResource(R.string.action_allow), color = IslandColors.Accent)
                         }
                     }
                 }
@@ -344,13 +365,13 @@ fun SettingsScreen(
                             )
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "No laptop paired",
+                                    text = stringResource(R.string.settings_no_laptop_title),
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.SemiBold,
                                     color = IslandColors.TextPrimary,
                                 )
                                 Text(
-                                    text = "Pair with IslandBridge Desktop to enable mirrored edge transfers.",
+                                    text = stringResource(R.string.settings_no_laptop_body),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = IslandColors.TextSecondary,
                                 )
@@ -363,7 +384,7 @@ fun SettingsScreen(
                                 contentColor = IslandColors.OnAccent,
                             ),
                         ) {
-                            Text("Go to Pair")
+                            Text(stringResource(R.string.settings_go_to_pair))
                         }
                     } else {
                         Row(
@@ -389,7 +410,7 @@ fun SettingsScreen(
                                         color = IslandColors.TextPrimary,
                                     )
                                     Text(
-                                        text = "Port ${activePairing.port}",
+                                        text = stringResource(R.string.settings_port_label, activePairing.port),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = IslandColors.TextSecondary,
                                     )
@@ -397,31 +418,31 @@ fun SettingsScreen(
                             }
                             when (checkKind) {
                                 CheckStatusKind.REACHABLE -> StatusPill(
-                                    label = "Connected",
+                                    label = stringResource(R.string.status_connected),
                                     accentColor = IslandColors.Success,
                                     containerColor = IslandColors.SuccessContainer,
                                 )
 
                                 CheckStatusKind.CHECKING -> StatusPill(
-                                    label = "Checking…",
+                                    label = stringResource(R.string.status_checking),
                                     accentColor = IslandColors.Accent,
                                     containerColor = IslandColors.AccentContainer,
                                 )
 
                                 CheckStatusKind.UNREACHABLE -> StatusPill(
-                                    label = "Offline",
+                                    label = stringResource(R.string.status_offline),
                                     accentColor = IslandColors.Warning,
                                     containerColor = IslandColors.WarningContainer,
                                 )
 
                                 CheckStatusKind.ERROR -> StatusPill(
-                                    label = "Error",
+                                    label = stringResource(R.string.status_error),
                                     accentColor = IslandColors.Error,
                                     containerColor = IslandColors.ErrorContainer,
                                 )
 
                                 CheckStatusKind.IDLE -> StatusPill(
-                                    label = "Paired",
+                                    label = stringResource(R.string.status_paired),
                                     accentColor = IslandColors.AccentSoft,
                                     containerColor = IslandColors.AccentContainer,
                                 )
@@ -439,7 +460,7 @@ fun SettingsScreen(
                                 verticalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
                                 Text(
-                                    text = "Assigned mirrored edge",
+                                    text = stringResource(R.string.settings_assigned_edge_label),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = IslandColors.TextSecondary,
                                 )
@@ -454,7 +475,7 @@ fun SettingsScreen(
 
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
-                                text = "Host candidates",
+                                text = stringResource(R.string.settings_host_candidates_label),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = IslandColors.TextSecondary,
                             )
@@ -468,7 +489,7 @@ fun SettingsScreen(
 
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
-                                text = "Pinned TLS SHA-256 fingerprint",
+                                text = stringResource(R.string.settings_pinned_fingerprint_label),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = IslandColors.TextSecondary,
                             )
@@ -519,7 +540,7 @@ fun SettingsScreen(
                                     )
                                 }
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Check Connection")
+                                Text(stringResource(R.string.settings_check_connection))
                             }
 
                             OutlinedButton(
@@ -533,7 +554,7 @@ fun SettingsScreen(
                                     modifier = Modifier.size(16.dp),
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Unpair")
+                                Text(stringResource(R.string.action_unpair))
                             }
                         }
                     }
@@ -604,17 +625,25 @@ fun SettingsScreen(
                             )
                         }
                         StatusPill(
-                            label = if (batteryExempt) "Unrestricted" else "Optimized",
+                            label = stringResource(
+                                if (batteryExempt) {
+                                    R.string.settings_battery_status_unrestricted
+                                } else {
+                                    R.string.settings_battery_status_optimized
+                                },
+                            ),
                             accentColor = if (batteryExempt) IslandColors.Success else IslandColors.Warning,
                             containerColor = if (batteryExempt) IslandColors.SuccessContainer else IslandColors.WarningContainer,
                         )
                     }
                     Text(
-                        text = if (batteryExempt) {
-                            "IslandBridge is exempt from battery optimization so queued transfers retry reliably in the background."
-                        } else {
-                            "Allow unrestricted battery usage so One UI does not pause queued transfers when the screen turns off."
-                        },
+                        text = stringResource(
+                            if (batteryExempt) {
+                                R.string.settings_battery_body_exempt
+                            } else {
+                                R.string.settings_battery_body_optimized
+                            },
+                        ),
                         style = MaterialTheme.typography.bodySmall,
                         color = IslandColors.TextSecondary,
                     )
@@ -630,7 +659,13 @@ fun SettingsScreen(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            if (batteryExempt) "Open Battery Settings" else stringResource(R.string.settings_battery_exempt_action),
+                            stringResource(
+                                if (batteryExempt) {
+                                    R.string.settings_battery_open_settings
+                                } else {
+                                    R.string.settings_battery_exempt_action
+                                },
+                            ),
                         )
                     }
                 }
@@ -670,14 +705,16 @@ fun SettingsScreen(
                             )
                         }
                         StatusPill(
-                            label = if (accessibilityEnabled) "Enabled" else "Disabled",
+                            label = stringResource(
+                                if (accessibilityEnabled) R.string.status_enabled else R.string.status_disabled,
+                            ),
                             accentColor = if (accessibilityEnabled) IslandColors.Success else IslandColors.Warning,
                             containerColor = if (accessibilityEnabled) IslandColors.SuccessContainer else IslandColors.WarningContainer,
                         )
                     }
 
                     Text(
-                        text = "Android 15 locks Accessibility toggles for sideloaded APKs until you allow restricted settings once:",
+                        text = stringResource(R.string.settings_restricted_intro),
                         style = MaterialTheme.typography.bodySmall,
                         color = IslandColors.TextSecondary,
                     )
@@ -685,19 +722,19 @@ fun SettingsScreen(
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         OnboardingStep(
                             number = 1,
-                            text = "Tap Open App Info below.",
+                            text = stringResource(R.string.settings_restricted_step_1),
                         )
                         OnboardingStep(
                             number = 2,
-                            text = "Tap the ⋮ menu in the top-right corner and select Allow restricted settings.",
+                            text = stringResource(R.string.settings_restricted_step_2),
                         )
                         OnboardingStep(
                             number = 3,
-                            text = "Return here and tap Open Accessibility Settings.",
+                            text = stringResource(R.string.settings_restricted_step_3),
                         )
                         OnboardingStep(
                             number = 4,
-                            text = "Open Installed apps → IslandBridge Edge Drop Zone and toggle it On.",
+                            text = stringResource(R.string.settings_restricted_step_4),
                         )
                     }
 
@@ -748,6 +785,11 @@ private fun EdgeBandControlsCard(
     onResetDefaults: () -> Unit,
 ) {
     val sendingEdge = EdgeMirror.tabletSendingEdgeFor(laptopEdge)
+    val overlapsSafetyZone = doesEdgeBandOverlapSafetyZone(
+        sendingEdge = sendingEdge,
+        centerFraction = centerFraction,
+        heightDp = heightDp,
+    )
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -775,14 +817,17 @@ private fun EdgeBandControlsCard(
                         text = if (isPaired) {
                             EdgeMirror.describeDirection(laptopEdge)
                         } else {
-                            "${EdgeMirror.describeDirection(laptopEdge)} (default preview)"
+                            stringResource(
+                                R.string.settings_edge_band_preview_direction,
+                                EdgeMirror.describeDirection(laptopEdge),
+                            )
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = IslandColors.AccentSoft,
                     )
                 }
                 TextButton(onClick = onResetDefaults) {
-                    Text("Reset", color = IslandColors.AccentSoft)
+                    Text(stringResource(R.string.action_reset), color = IslandColors.AccentSoft)
                 }
             }
 
@@ -790,6 +835,7 @@ private fun EdgeBandControlsCard(
                 sendingEdge = sendingEdge,
                 centerFraction = centerFraction,
                 heightDp = heightDp,
+                overlapsSafetyZone = overlapsSafetyZone,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(176.dp)
@@ -797,13 +843,39 @@ private fun EdgeBandControlsCard(
                     .background(IslandColors.SurfaceInset),
             )
 
+            if (overlapsSafetyZone) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.WarningAmber,
+                        contentDescription = null,
+                        tint = IslandColors.Warning,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = stringResource(R.string.settings_edge_band_overlap_warning),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = IslandColors.Warning,
+                    )
+                }
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(18.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                LegendChip(color = IslandColors.Accent, label = "Sending band")
-                LegendChip(color = IslandColors.Warning, label = "Back-swipe safety zone")
+                LegendChip(
+                    color = if (overlapsSafetyZone) IslandColors.Warning else IslandColors.Accent,
+                    label = stringResource(R.string.settings_edge_band_legend_sending),
+                )
+                LegendChip(
+                    color = IslandColors.Warning,
+                    label = stringResource(R.string.settings_edge_band_legend_safety),
+                )
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -812,12 +884,15 @@ private fun EdgeBandControlsCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
-                        text = "Vertical position",
+                        text = stringResource(R.string.settings_edge_band_position_label),
                         style = MaterialTheme.typography.bodySmall,
                         color = IslandColors.TextPrimary,
                     )
                     Text(
-                        text = "${(centerFraction * 100f).roundToInt()}% from top",
+                        text = stringResource(
+                            R.string.settings_edge_band_position_value,
+                            (centerFraction * 100f).roundToInt(),
+                        ),
                         style = MaterialTheme.typography.labelMedium,
                         fontFamily = FontFamily.Monospace,
                         color = IslandColors.AccentSoft,
@@ -841,12 +916,16 @@ private fun EdgeBandControlsCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
-                        text = "Strip height",
+                        text = stringResource(R.string.settings_edge_band_height_label),
                         style = MaterialTheme.typography.bodySmall,
                         color = IslandColors.TextPrimary,
                     )
                     Text(
-                        text = "$heightDp dp (max ${PairStore.MAX_EDGE_BAND_HEIGHT_DP} dp)",
+                        text = stringResource(
+                            R.string.settings_edge_band_height_value,
+                            heightDp,
+                            PairStore.MAX_EDGE_BAND_HEIGHT_DP,
+                        ),
                         style = MaterialTheme.typography.labelMedium,
                         fontFamily = FontFamily.Monospace,
                         color = IslandColors.AccentSoft,
@@ -879,6 +958,7 @@ private fun TabletEdgePreviewDiagram(
     sendingEdge: DeviceEdge,
     centerFraction: Float,
     heightDp: Int,
+    overlapsSafetyZone: Boolean,
     modifier: Modifier = Modifier,
 ) {
     Canvas(modifier = modifier.padding(16.dp)) {
@@ -917,7 +997,7 @@ private fun TabletEdgePreviewDiagram(
         )
 
         // Shaded lower Back-swipe safety zones on left & right lower edges (bottom 35%)
-        val safetyZoneHeight = screenHeight * 0.35f
+        val safetyZoneHeight = screenHeight * SAFETY_ZONE_FRACTION
         val safetyTop = screenTop + screenHeight - safetyZoneHeight
         val safetyWidth = 10.dp.toPx()
         drawRoundRect(
@@ -952,18 +1032,18 @@ private fun TabletEdgePreviewDiagram(
             hatchY += hatchStep
         }
 
-        // Sending edge band proportional to slider values
-        val bandFractionHeight = (heightDp.toFloat() / REFERENCE_TABLET_HEIGHT_DP).coerceIn(0.10f, 0.30f)
+        // Sending edge band drawn at its true proportional position (never hidden above safety zone)
+        val bandFractionHeight = (heightDp.toFloat() / REFERENCE_TABLET_HEIGHT_DP).coerceIn(0f, 1f)
         val bandThickness = 7.dp.toPx()
         val glowThickness = 14.dp.toPx()
+        val bandColor = if (overlapsSafetyZone) IslandColors.Warning else IslandColors.Accent
 
         when (sendingEdge) {
             DeviceEdge.LEFT, DeviceEdge.RIGHT -> {
-                val bandHeight = (screenHeight * bandFractionHeight).coerceAtLeast(18.dp.toPx())
-                val minBandTop = screenTop + 4.dp.toPx()
-                val maxBandTop = maxOf(minBandTop, safetyTop - bandHeight - 2.dp.toPx())
+                val bandHeight = (screenHeight * bandFractionHeight).coerceIn(6.dp.toPx(), screenHeight)
                 val bandTop = (screenTop + screenHeight * centerFraction - bandHeight / 2f)
-                    .coerceIn(minBandTop, maxBandTop)
+                    .coerceIn(screenTop, maxOf(screenTop, screenTop + screenHeight - bandHeight))
+                val bandBottom = bandTop + bandHeight
                 val bandX = if (sendingEdge == DeviceEdge.LEFT) {
                     screenLeft
                 } else {
@@ -975,17 +1055,27 @@ private fun TabletEdgePreviewDiagram(
                     screenLeft + screenWidth - glowThickness
                 }
                 drawRoundRect(
-                    color = IslandColors.Accent.copy(alpha = 0.30f),
-                    topLeft = Offset(glowX, bandTop - 4.dp.toPx()),
-                    size = Size(glowThickness, bandHeight + 8.dp.toPx()),
+                    color = bandColor.copy(alpha = 0.30f),
+                    topLeft = Offset(glowX, maxOf(screenTop, bandTop - 4.dp.toPx())),
+                    size = Size(glowThickness, minOf(screenHeight, bandHeight + 8.dp.toPx())),
                     cornerRadius = CornerRadius(8.dp.toPx(), 8.dp.toPx()),
                 )
                 drawRoundRect(
-                    color = IslandColors.Accent,
+                    color = bandColor,
                     topLeft = Offset(bandX, bandTop),
                     size = Size(bandThickness, bandHeight),
                     cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
                 )
+                if (overlapsSafetyZone && bandBottom > safetyTop) {
+                    val overlapTop = maxOf(bandTop, safetyTop)
+                    drawRoundRect(
+                        color = IslandColors.Error.copy(alpha = 0.45f),
+                        topLeft = Offset(glowX, overlapTop),
+                        size = Size(glowThickness, bandBottom - overlapTop),
+                        cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
+                        style = Stroke(width = 1.5.dp.toPx()),
+                    )
+                }
             }
 
             DeviceEdge.TOP, DeviceEdge.BOTTOM -> {

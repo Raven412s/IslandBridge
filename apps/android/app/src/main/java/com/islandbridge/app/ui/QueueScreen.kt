@@ -48,7 +48,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,7 +65,6 @@ import com.islandbridge.app.bg.TransferForegroundService
 import com.islandbridge.app.data.TransferFileEntity
 import com.islandbridge.app.data.TransferWithFiles
 import com.islandbridge.app.model.TransferState
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 @Composable
@@ -75,7 +73,6 @@ fun QueueScreen(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
 
     val transfers by app.queueDao.observeAll().collectAsState(initial = emptyList())
     val totalSnapshotBytes by app.queueDao.totalSnapshotBytes().collectAsState(initial = 0L)
@@ -114,9 +111,9 @@ fun QueueScreen(
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
                             text = if (transfers.isEmpty()) {
-                                "Ready for incoming shares"
+                                stringResource(R.string.queue_ready_subtitle)
                             } else {
-                                "$activeCount active • $completedCount completed"
+                                stringResource(R.string.queue_counts_subtitle, activeCount, completedCount)
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = IslandColors.TextSecondary,
@@ -124,7 +121,7 @@ fun QueueScreen(
                     }
                     OutlinedButton(
                         onClick = {
-                            scope.launch(Dispatchers.IO) {
+                            app.appScope.launch {
                                 app.queueDao.deleteCompleted()
                             }
                         },
@@ -168,7 +165,10 @@ fun QueueScreen(
                                 modifier = Modifier.size(18.dp),
                             )
                             Text(
-                                text = "Offline snapshots: ${Formatters.formatBytes(totalSnapshotBytes)}",
+                                text = stringResource(
+                                    R.string.queue_offline_snapshots,
+                                    Formatters.formatBytes(totalSnapshotBytes),
+                                ),
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium,
                                 color = IslandColors.TextPrimary,
@@ -176,7 +176,7 @@ fun QueueScreen(
                         }
                         if (totalSnapshotBytes > 0L) {
                             StatusPill(
-                                label = "Cached locally",
+                                label = stringResource(R.string.queue_cached_locally),
                                 accentColor = IslandColors.AccentSoft,
                                 containerColor = IslandColors.AccentContainer,
                             )
@@ -200,7 +200,7 @@ fun QueueScreen(
                             TransferForegroundService.start(context, item.transfer.transferId)
                         },
                         onCancel = {
-                            scope.launch(Dispatchers.IO) {
+                            app.appScope.launch {
                                 app.transferEngine.cancelTransfer(item.transfer.transferId)
                             }
                         },
@@ -270,8 +270,8 @@ private fun TransferQueueCard(
 
     val titleText = when {
         sortedFiles.size == 1 -> sortedFiles.first().relativePath
-        transfer.fileCount > 1 -> "${transfer.fileCount} files"
-        else -> "Transfer ${transfer.transferId.take(8)}"
+        transfer.fileCount > 1 -> stringResource(R.string.queue_multi_file_title, transfer.fileCount)
+        else -> stringResource(R.string.queue_fallback_transfer_title, transfer.transferId.take(8))
     }
     val progressFraction = if (transfer.totalBytes > 0L) {
         (transfer.bytesSent.toFloat() / transfer.totalBytes.toFloat()).coerceIn(0f, 1f)
@@ -321,7 +321,7 @@ private fun TransferQueueCard(
                     }
                 }
                 StatusPill(
-                    label = style.label,
+                    label = stringResource(style.labelRes),
                     accentColor = style.accent,
                     containerColor = style.container,
                 )
@@ -362,7 +362,7 @@ private fun TransferQueueCard(
                 if (transfer.totalBytes > 0L) {
                     val percent = (progressFraction * 100f).toInt()
                     Text(
-                        text = "$percent%",
+                        text = stringResource(R.string.queue_percent_label, percent),
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = IslandColors.TextSecondary,
@@ -399,7 +399,11 @@ private fun TransferQueueCard(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
-                            text = if (expanded) "Hide ${sortedFiles.size} files" else "Show ${sortedFiles.size} files",
+                            text = if (expanded) {
+                                stringResource(R.string.queue_hide_files, sortedFiles.size)
+                            } else {
+                                stringResource(R.string.queue_show_files, sortedFiles.size)
+                            },
                             style = MaterialTheme.typography.labelMedium,
                             color = IslandColors.AccentSoft,
                         )
@@ -439,7 +443,7 @@ private fun TransferQueueCard(
                             modifier = Modifier.size(16.dp),
                         )
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("Cancel")
+                        Text(stringResource(R.string.action_cancel))
                     }
 
                     if (transfer.state != TransferState.TRANSFERRING) {
@@ -456,7 +460,7 @@ private fun TransferQueueCard(
                                 modifier = Modifier.size(16.dp),
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Retry")
+                            Text(stringResource(R.string.action_retry))
                         }
                     }
                 }
@@ -524,7 +528,7 @@ private fun TransferFileRow(file: TransferFileEntity) {
 }
 
 private data class TransferStateStyle(
-    val label: String,
+    val labelRes: Int,
     val accent: Color,
     val container: Color,
     val icon: androidx.compose.ui.graphics.vector.ImageVector,
@@ -532,42 +536,42 @@ private data class TransferStateStyle(
 
 private fun transferStateStyle(state: TransferState): TransferStateStyle = when (state) {
     TransferState.QUEUED -> TransferStateStyle(
-        label = "QUEUED",
+        labelRes = R.string.queue_state_queued,
         accent = IslandColors.AccentSoft,
         container = IslandColors.AccentContainer,
         icon = Icons.Rounded.Schedule,
     )
 
     TransferState.WAITING_DEST -> TransferStateStyle(
-        label = "WAITING_DEST",
+        labelRes = R.string.queue_state_waiting_dest,
         accent = IslandColors.Warning,
         container = IslandColors.WarningContainer,
         icon = Icons.Rounded.Schedule,
     )
 
     TransferState.TRANSFERRING -> TransferStateStyle(
-        label = "TRANSFERRING",
+        labelRes = R.string.queue_state_transferring,
         accent = IslandColors.Accent,
         container = IslandColors.AccentContainer,
         icon = Icons.Rounded.CloudUpload,
     )
 
     TransferState.PAUSED -> TransferStateStyle(
-        label = "PAUSED",
+        labelRes = R.string.queue_state_paused,
         accent = IslandColors.Warning,
         container = IslandColors.WarningContainer,
         icon = Icons.Rounded.PauseCircleOutline,
     )
 
     TransferState.COMPLETED -> TransferStateStyle(
-        label = "COMPLETED",
+        labelRes = R.string.queue_state_completed,
         accent = IslandColors.Success,
         container = IslandColors.SuccessContainer,
         icon = Icons.Rounded.CheckCircle,
     )
 
     TransferState.FAILED -> TransferStateStyle(
-        label = "FAILED",
+        labelRes = R.string.queue_state_failed,
         accent = IslandColors.Error,
         container = IslandColors.ErrorContainer,
         icon = Icons.Rounded.ErrorOutline,

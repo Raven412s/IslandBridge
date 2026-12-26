@@ -1,9 +1,12 @@
 package com.islandbridge.app
 
 import com.islandbridge.app.model.DEFAULT_HTTPS_PORT
+import com.islandbridge.app.model.DeviceEdge
 import com.islandbridge.app.ui.Formatters
 import com.islandbridge.app.ui.QrParseResult
+import com.islandbridge.app.ui.doesEdgeBandOverlapSafetyZone
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -168,5 +171,15 @@ class FormattersTest {
         )
         assertTrue(valid is QrParseResult.Valid)
         assertEquals("192.168.1.42", (valid as QrParseResult.Valid).payload.laptopName)
+    }
+
+    @Test
+    fun edgeBandOverlapDetectsBackSwipeSafetyZoneAccurately() {
+        assertFalse(doesEdgeBandOverlapSafetyZone(DeviceEdge.RIGHT, centerFraction = 0.30f, heightDp = 160))
+        assertTrue(doesEdgeBandOverlapSafetyZone(DeviceEdge.RIGHT, centerFraction = 0.60f, heightDp = 200))
+        assertTrue(doesEdgeBandOverlapSafetyZone(DeviceEdge.LEFT, centerFraction = 0.60f, heightDp = 160))
+        assertFalse(doesEdgeBandOverlapSafetyZone(DeviceEdge.RIGHT, centerFraction = 0.60f, heightDp = 48))
+        assertFalse(doesEdgeBandOverlapSafetyZone(DeviceEdge.TOP, centerFraction = 0.60f, heightDp = 200))
+        assertFalse(doesEdgeBandOverlapSafetyZone(DeviceEdge.BOTTOM, centerFraction = 0.60f, heightDp = 200))
     }
 }
