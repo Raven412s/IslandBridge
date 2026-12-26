@@ -1,0 +1,683 @@
+import crypto from 'node:crypto';
+import dgram from 'node:dgram';
+import fs from 'node:fs/promises';
+import https from 'node:https';
+import os from 'node:os';
+import path from 'node:path';
+import vm from 'node:vm';
+import { PROTOCOL_VERSION } from '@islandbridge/shared';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import WebSocket from 'ws';
+import { ConfigStore } from '../src/main/config-store';
+import { DiscoveryService } from '../src/main/discovery';
+import { LanServer } from '../src/main/lan-server';
+import { ensureTlsIdentity, type TlsIdentity } from '../src/main/tls-manager';
+import { TransferManager } from '../src/main/transfer-manager';
+
+interface HttpResult {
+  statusCode: number;
+  headers: https.RequestOptions['headers'] & Record<string, string | string[] | undefined>;
+  body: string;
+}
+
+function sha256Hex(data: Buffer | string): string {
+  return crypto.createHash('sha256').update(data).digest('hex');
+}
+
+function makeWrongPin(validPin: string, offset = 1): string {
+  const numeric = (Number.parseInt(validPin, 10) + offset) % 1_000_000;
+  return numeric.toString().padStart(6, '0');
+}
+
+function httpsRequest(options: {
+  port: number;
+  ca: string;
+  method: string;
+  path: string;
+  headers?: Record<string, string | number>;
+  body?: string | Buffer;
+}): Promise<HttpResult> {
+  return new Promise((resolve, reject) => {
+    const bodyBuf =
+      options.body === undefined
+        ? undefined
+        : Buffer.isBuffer(options.body)
+          ? options.body
+          : Buffer.from(options.body, 'utf8');
+
+    const headers: Record<string, string | number> = {
+      ...(options.headers ?? {}),
+    };
+    if (bodyBuf !== undefined && headers['Content-Length'] === undefined && headers['content-length'] === undefined) {
+      headers['Content-Length'] = bodyBuf.length;
+    }
+
+    const req = https.request(
+      {
+        hostname: '127.0.0.1',
+        port: options.port,
+        method: options.method,
+        path: options.path,
+        ca: options.ca,
+        headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          resolve({
+            statusCode: res.statusCode ?? 0,
+            headers: res.headers as Record<string, string | string[] | undefined>,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      },
+    );
+
+    req.on('error', reject);
+    if (bodyBuf !== undefined) {
+      req.write(bodyBuf);
+    }
+    req.end();
+  });
+}
+
+function connectWs(options: {
+  url: string;
+  ca: string;
+  headers?: Record<string, string>;
+}): Promise<
+  | { kind: 'open'; ws: WebSocket }
+  | { kind: 'rejected'; statusCode: number }
+  | { kind: 'closed'; code: number }
+> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const ws = new WebSocket(options.url, {
+      ca: options.ca,
+      headers: options.headers,
+    });
+
+    ws.once('open', () => {
+      if (!settled) {
+        settled = true;
+        resolve({ kind: 'open', ws });
+      }
+    });
+
+    ws.once('unexpected-response', (_req, res) => {
+      if (!settled) {
+        settled = true;
+        res.resume();
+        resolve({ kind: 'rejected', statusCode: res.statusCode ?? 0 });
+      }
+    });
+
+    ws.once('close', (code) => {
+      if (!settled) {
+        settled = true;
+        resolve({ kind: 'closed', code });
+      }
+    });
+
+    ws.once('error', (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+  });
+}
+
+describe('LanServer & DiscoveryService', () => {
+  let tmpDir: string;
+  let destDir: string;
+  let configStore: ConfigStore;
+  let transferManager: TransferManager;
+  let tlsIdentity: TlsIdentity;
+  let server: LanServer;
+  let port: number;
+
+  beforeEach(async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'islandbridge-lan-'));
+    destDir = path.join(tmpDir, 'dest');
+    await fs.mkdir(destDir, { recursive: true });
+
+    configStore = new ConfigStore(path.join(tmpDir, 'config.json'));
+    await configStore.load();
+
+    tlsIdentity = await ensureTlsIdentity(path.join(tmpDir, 'tls'));
+
+    transferManager = new TransferManager(
+      path.join(tmpDir, 'transfers.json'),
+      async () => 10 * 1024 * 1024 * 1024,
+    );
+    await transferManager.init();
+
+    server = new LanServer({
+      configStore,
+      transferManager,
+      tlsIdentity,
+      laptopName: 'Test-Laptop',
+    });
+
+    const started = await server.start(0);
+    port = started.port;
+    expect(port).toBeGreaterThan(0);
+    expect(server.getPort()).toBe(port);
+    expect(started.fingerprintSha256).toBe(tlsIdentity.fingerprintSha256);
+  });
+
+  afterEach(async () => {
+    await server.stop();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  async function pairDevice(deviceName = 'Galaxy Tab A9', deviceType = 'tablet'): Promise<{
+    deviceId: string;
+    token: string;
+    assignedEdge: string;
+  }> {
+    const res = await httpsRequest({
+      port,
+      ca: tlsIdentity.certPem,
+      method: 'POST',
+      path: '/api/pair',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        pin: configStore.getPairingPin(),
+        deviceName,
+        deviceType,
+      }),
+    });
+    expect(res.statusCode).toBe(200);
+    return JSON.parse(res.body) as {
+      deviceId: string;
+      token: string;
+      assignedEdge: string;
+    };
+  }
+
+  it('POST /api/pair exchanges valid PIN for deviceId, token, assignedEdge, laptopName, protocolVersion', async () => {
+    const res = await httpsRequest({
+      port,
+      ca: tlsIdentity.certPem,
+      method: 'POST',
+      path: '/api/pair',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        pin: configStore.getPairingPin(),
+        deviceName: 'Tab A9',
+        deviceType: 'tablet',
+      }),
+    });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body) as Record<string, unknown>;
+    expect(typeof body.deviceId).toBe('string');
+    expect(typeof body.token).toBe('string');
+    expect((body.token as string).length).toBeGreaterThanOrEqual(32);
+    expect(['left', 'right', 'top', 'bottom']).toContain(body.assignedEdge);
+    expect(body.laptopName).toBe('Test-Laptop');
+    expect(body.protocolVersion).toBe(PROTOCOL_VERSION);
+
+    const statusRes = await httpsRequest({
+      port,
+      ca: tlsIdentity.certPem,
+      method: 'GET',
+      path: '/api/status',
+      headers: { Authorization: `Bearer ${body.token as string}` },
+    });
+    expect(statusRes.statusCode).toBe(200);
+    expect(JSON.parse(statusRes.body)).toEqual({
+      laptopName: 'Test-Laptop',
+      assignedEdge: body.assignedEdge,
+      protocolVersion: PROTOCOL_VERSION,
+      serverPort: port,
+    });
+  });
+
+  it('rejects missing or invalid Bearer tokens with 401 on HTTP routes and 401/4401 on WSS /ws', async () => {
+    for (const authHeader of [undefined, 'Bearer invalid-token', 'Basic abc']) {
+      const headers: Record<string, string> = {};
+      if (authHeader !== undefined) {
+        headers.Authorization = authHeader;
+      }
+
+      const statusRes = await httpsRequest({
+        port,
+        ca: tlsIdentity.certPem,
+        method: 'GET',
+        path: '/api/status',
+        headers,
+      });
+      expect(statusRes.statusCode).toBe(401);
+
+      const offerRes = await httpsRequest({
+        port,
+        ca: tlsIdentity.certPem,
+        method: 'POST',
+        path: '/api/transfers/offer',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          transferId: 'unauth-tx',
+          clientCreatedAt: new Date().toISOString(),
+          files: [{ fileId: 'f1', relativePath: 'a.txt', sizeBytes: 1, mimeType: 'text/plain' }],
+          totalBytes: 1,
+        }),
+      });
+      expect(offerRes.statusCode).toBe(401);
+    }
+
+    const noTokenWs = await connectWs({
+      url: `wss://127.0.0.1:${port}/ws`,
+      ca: tlsIdentity.certPem,
+    });
+    if (noTokenWs.kind === 'rejected') {
+      expect(noTokenWs.statusCode).toBe(401);
+    } else if (noTokenWs.kind === 'closed') {
+      expect(noTokenWs.code).toBe(4401);
+    } else {
+      noTokenWs.ws.close();
+      expect.unreachable('Expected unauthorized WS connection to be rejected');
+    }
+
+    const badTokenWs = await connectWs({
+      url: `wss://127.0.0.1:${port}/ws?token=definitely-wrong`,
+      ca: tlsIdentity.certPem,
+    });
+    if (badTokenWs.kind === 'rejected') {
+      expect(badTokenWs.statusCode).toBe(401);
+    } else if (badTokenWs.kind === 'closed') {
+      expect(badTokenWs.code).toBe(4401);
+    } else {
+      badTokenWs.ws.close();
+      expect.unreachable('Expected invalid-token WS connection to be rejected');
+    }
+  });
+
+  it('rate-limits 5 consecutive failed PIN attempts per remote IP with 429 on the 6th attempt', async () => {
+    const validPin = configStore.getPairingPin();
+
+    for (let i = 1; i <= 5; i += 1) {
+      const res = await httpsRequest({
+        port,
+        ca: tlsIdentity.certPem,
+        method: 'POST',
+        path: '/api/pair',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pin: makeWrongPin(validPin, i),
+          deviceName: `Intruder ${i}`,
+          deviceType: 'phone',
+        }),
+      });
+      expect(res.statusCode).toBe(401);
+    }
+
+    // Even with the right PIN, the 6th attempt during the 30s cooldown must be 429.
+    const lockedRes = await httpsRequest({
+      port,
+      ca: tlsIdentity.certPem,
+      method: 'POST',
+      path: '/api/pair',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        pin: validPin,
+        deviceName: 'Valid Attempt While Locked',
+        deviceType: 'phone',
+      }),
+    });
+    expect(lockedRes.statusCode).toBe(429);
+    const retryAfter = Number.parseInt(String(lockedRes.headers['retry-after'] ?? '0'), 10);
+    expect(retryAfter).toBeGreaterThan(0);
+    expect(retryAfter).toBeLessThanOrEqual(30);
+  });
+
+  it('completes full HTTPS streaming round-trip: offer -> accept -> PUT 2 chunks -> HEAD -> complete', async () => {
+    const { token } = await pairDevice();
+    const authHeaders = { Authorization: `Bearer ${token}` };
+
+    const chunk1 = Buffer.from('Hello IslandBridge ');
+    const chunk2 = Buffer.from('streaming over pinned TLS!');
+    const fullContent = Buffer.concat([chunk1, chunk2]);
+    const digest = sha256Hex(fullContent);
+    const transferId = 'tx-roundtrip-1';
+    const fileId = 'file-1';
+
+    const offerRes = await httpsRequest({
+      port,
+      ca: tlsIdentity.certPem,
+      method: 'POST',
+      path: '/api/transfers/offer',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        transferId,
+        clientCreatedAt: new Date().toISOString(),
+        files: [
+          {
+            fileId,
+            relativePath: 'docs/hello.txt',
+            sizeBytes: fullContent.length,
+            mimeType: 'text/plain',
+            sha256: digest,
+          },
+        ],
+        totalBytes: fullContent.length,
+      }),
+    });
+    expect(offerRes.statusCode).toBe(201);
+    expect(JSON.parse(offerRes.body)).toEqual({
+      transferId,
+      status: 'WAITING_DEST',
+    });
+
+    await transferManager.acceptTransfer(transferId, destDir, 'keep_both');
+
+    const put1 = await httpsRequest({
+      port,
+      ca: tlsIdentity.certPem,
+      method: 'PUT',
+      path: `/api/transfers/${transferId}/files/${fileId}`,
+      headers: {
+        ...authHeaders,
+        'Content-Range': `bytes 0-${chunk1.length - 1}/${fullContent.length}`,
+        'Content-Type': 'application/octet-stream',
+      },
+      body: chunk1,
+    });
+    expect(put1.statusCode).toBe(200);
+    expect(JSON.parse(put1.body)).toEqual({ bytesReceived: chunk1.length });
+
+    const headRes = await httpsRequest({
+      port,
+      ca: tlsIdentity.certPem,
+      method: 'HEAD',
+      path: `/api/transfers/${transferId}/files/${fileId}`,
+      headers: authHeaders,
+    });
+    expect(headRes.statusCode).toBe(200);
+    expect(headRes.headers['x-bytes-received']).toBe(String(chunk1.length));
+    expect(headRes.headers['x-file-size']).toBe(String(fullContent.length));
+    expect(headRes.body).toBe('');
+
+    const put2 = await httpsRequest({
+      port,
+      ca: tlsIdentity.certPem,
+      method: 'PUT',
+      path: `/api/transfers/${transferId}/files/${fileId}`,
+      headers: {
+        ...authHeaders,
+        'Content-Range': `bytes ${chunk1.length}-${fullContent.length - 1}/${fullContent.length}`,
+        'Content-Type': 'application/octet-stream',
+      },
+      body: chunk2,
+    });
+    expect(put2.statusCode).toBe(200);
+    expect(JSON.parse(put2.body)).toEqual({ bytesReceived: fullContent.length });
+
+    const completeRes = await httpsRequest({
+      port,
+      ca: tlsIdentity.certPem,
+      method: 'POST',
+      path: `/api/transfers/${transferId}/complete`,
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        files: [{ fileId, sha256: digest }],
+      }),
+    });
+    expect(completeRes.statusCode).toBe(200);
+    const completed = JSON.parse(completeRes.body) as { status: string };
+    expect(completed.status).toBe('COMPLETED');
+
+    const saved = await fs.readFile(path.join(destDir, 'docs', 'hello.txt'));
+    expect(saved.equals(fullContent)).toBe(true);
+  });
+
+  it('supports X-Offset + Content-Length fallback and rejects malformed Content-Range or oversized JSON bodies', async () => {
+    const { token } = await pairDevice('Device A', 'phone');
+    const other = await pairDevice('Device B', 'phone');
+    const authHeaders = { Authorization: `Bearer ${token}` };
+
+    // Oversized JSON body (> 1 MB) returns 413 cleanly.
+    const bigBody = JSON.stringify({ pad: 'x'.repeat(1024 * 1024 + 128) });
+    const tooBigRes = await httpsRequest({
+      port,
+      ca: tlsIdentity.certPem,
+      method: 'POST',
+      path: '/api/transfers/offer',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: bigBody,
+    });
+    expect(tooBigRes.statusCode).toBe(413);
+
+    const payload = Buffer.from('abcdef');
+    const transferId = 'tx-xoffset';
+    const fileId = 'f1';
+    const offerRes = await httpsRequest({
+      port,
+      ca: tlsIdentity.certPem,
+      method: 'POST',
+      path: '/api/transfers/offer',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        transferId,
+        clientCreatedAt: new Date().toISOString(),
+        files: [{ fileId, relativePath: 'offset.bin', sizeBytes: payload.length, mimeType: 'application/octet-stream' }],
+        totalBytes: payload.length,
+      }),
+    });
+    expect(offerRes.statusCode).toBe(201);
+    await transferManager.acceptTransfer(transferId, destDir, 'keep_both');
+
+    // Malformed Content-Range is rejected with 400.
+    const badRange = await httpsRequest({
+      port,
+      ca: tlsIdentity.certPem,
+      method: 'PUT',
+      path: `/api/transfers/${transferId}/files/${fileId}`,
+      headers: { ...authHeaders, 'Content-Range': 'bytes bad-range' },
+      body: payload,
+    });
+    expect(badRange.statusCode).toBe(400);
+
+    // Device B cannot inspect or cancel Device A's transfer.
+    const crossHead = await httpsRequest({
+      port,
+      ca: tlsIdentity.certPem,
+      method: 'HEAD',
+      path: `/api/transfers/${transferId}/files/${fileId}`,
+      headers: { Authorization: `Bearer ${other.token}` },
+    });
+    expect(crossHead.statusCode).toBe(404);
+
+    // Valid X-Offset + Content-Length fallback streams cleanly.
+    const putOffset = await httpsRequest({
+      port,
+      ca: tlsIdentity.certPem,
+      method: 'PUT',
+      path: `/api/transfers/${transferId}/files/${fileId}`,
+      headers: { ...authHeaders, 'X-Offset': '0', 'Content-Length': payload.length },
+      body: payload,
+    });
+    expect(putOffset.statusCode).toBe(200);
+    expect(JSON.parse(putOffset.body)).toEqual({ bytesReceived: payload.length });
+
+    // Cancel returns { ok: true }.
+    const cancelRes = await httpsRequest({
+      port,
+      ca: tlsIdentity.certPem,
+      method: 'POST',
+      path: `/api/transfers/${transferId}/cancel`,
+      headers: authHeaders,
+    });
+    expect(cancelRes.statusCode).toBe(200);
+    expect(JSON.parse(cancelRes.body)).toEqual({ ok: true });
+  });
+
+  it('returns 201 ACCEPTED with resumeOffsets when re-offering a PAUSED transfer', async () => {
+    const { token } = await pairDevice();
+    const authHeaders = { Authorization: `Bearer ${token}` };
+    const transferId = 'tx-paused-reoffer';
+    const fileId = 'f1';
+    const payload = Buffer.from('partial-data-bytes');
+
+    const offerBody = JSON.stringify({
+      transferId,
+      clientCreatedAt: new Date().toISOString(),
+      files: [{ fileId, relativePath: 'resume.bin', sizeBytes: payload.length, mimeType: 'application/octet-stream' }],
+      totalBytes: payload.length,
+    });
+
+    const firstOffer = await httpsRequest({
+      port,
+      ca: tlsIdentity.certPem,
+      method: 'POST',
+      path: '/api/transfers/offer',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: offerBody,
+    });
+    expect(firstOffer.statusCode).toBe(201);
+    await transferManager.acceptTransfer(transferId, destDir, 'keep_both');
+
+    const firstPart = payload.subarray(0, 7);
+    const putRes = await httpsRequest({
+      port,
+      ca: tlsIdentity.certPem,
+      method: 'PUT',
+      path: `/api/transfers/${transferId}/files/${fileId}`,
+      headers: {
+        ...authHeaders,
+        'Content-Range': `bytes 0-${firstPart.length - 1}/${payload.length}`,
+      },
+      body: firstPart,
+    });
+    expect(putRes.statusCode).toBe(200);
+
+    await transferManager.pauseTransfer(transferId);
+
+    const reoffer = await httpsRequest({
+      port,
+      ca: tlsIdentity.certPem,
+      method: 'POST',
+      path: '/api/transfers/offer',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: offerBody,
+    });
+    expect(reoffer.statusCode).toBe(201);
+    expect(JSON.parse(reoffer.body)).toEqual({
+      transferId,
+      status: 'ACCEPTED',
+      resumeOffsets: { [fileId]: 7 },
+    });
+  });
+
+  it('GET /send returns 200 text/html with file input and webkitdirectory', async () => {
+    const res = await httpsRequest({
+      port,
+      ca: tlsIdentity.certPem,
+      method: 'GET',
+      path: '/send',
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(String(res.headers['content-type'])).toContain('text/html');
+    expect(res.body).toContain('type="file"');
+    expect(res.body).toContain('webkitdirectory');
+    expect(res.body).toContain('crypto.subtle.digest');
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(res.body);
+    expect(scriptMatch).not.toBeNull();
+    expect(() => new vm.Script(scriptMatch![1]!, { filename: 'send-page.js' })).not.toThrow();
+  });
+
+  it('delivers broadcasted transfer events to authenticated WSS /ws clients', async () => {
+    const { token } = await pairDevice();
+
+    const byQuery = await connectWs({
+      url: `wss://127.0.0.1:${port}/ws?token=${encodeURIComponent(token)}`,
+      ca: tlsIdentity.certPem,
+    });
+    expect(byQuery.kind).toBe('open');
+
+    const byHeader = await connectWs({
+      url: `wss://127.0.0.1:${port}/ws`,
+      ca: tlsIdentity.certPem,
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(byHeader.kind).toBe('open');
+
+    if (byQuery.kind !== 'open' || byHeader.kind !== 'open') {
+      return;
+    }
+
+    try {
+      const receivedQuery: Array<Record<string, unknown>> = [];
+      const receivedHeader: Array<Record<string, unknown>> = [];
+
+      const waitForTwo = (ws: WebSocket, bucket: Array<Record<string, unknown>>): Promise<void> =>
+        new Promise((resolve) => {
+          ws.on('message', (data) => {
+            bucket.push(JSON.parse(String(data)) as Record<string, unknown>);
+            if (bucket.length === 2) {
+              resolve();
+            }
+          });
+        });
+
+      const p1 = waitForTwo(byQuery.ws, receivedQuery);
+      const p2 = waitForTwo(byHeader.ws, receivedHeader);
+
+      server.broadcastEvent({ type: 'transfer:accepted', transferId: 'tx-ws-1' });
+      server.broadcastEvent({ type: 'transfer:completed', transferId: 'tx-ws-1' });
+
+      await Promise.all([p1, p2]);
+
+      expect(receivedQuery).toEqual([
+        { type: 'transfer:accepted', transferId: 'tx-ws-1' },
+        { type: 'transfer:completed', transferId: 'tx-ws-1' },
+      ]);
+      expect(receivedHeader).toEqual(receivedQuery);
+    } finally {
+      byQuery.ws.close();
+      byHeader.ws.close();
+    }
+  });
+
+  it('DiscoveryService responds to ISLANDBRIDGE_DISCOVER_V1 UDP beacon', async () => {
+    const udpPort = 47899;
+    const discovery = new DiscoveryService({ udpPort, enableMdns: false });
+    discovery.start({
+      port,
+      laptopName: 'Test-Laptop',
+      fingerprintSha256: tlsIdentity.fingerprintSha256,
+    });
+
+    const client = dgram.createSocket('udp4');
+    try {
+      const response = await new Promise<Record<string, unknown>>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('UDP beacon response timed out')), 2000);
+        client.once('message', (msg) => {
+          clearTimeout(timer);
+          resolve(JSON.parse(msg.toString('utf8')) as Record<string, unknown>);
+        });
+        client.once('error', (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        const probe = Buffer.from('ISLANDBRIDGE_DISCOVER_V1', 'utf8');
+        client.send(probe, udpPort, '127.0.0.1');
+      });
+
+      expect(response).toEqual({
+        type: 'ISLANDBRIDGE_BEACON_V1',
+        laptopName: 'Test-Laptop',
+        port,
+        fingerprintSha256: tlsIdentity.fingerprintSha256,
+        protocolVersion: PROTOCOL_VERSION,
+      });
+    } finally {
+      client.close();
+      discovery.stop();
+    }
+  });
+});
