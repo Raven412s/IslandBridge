@@ -366,7 +366,8 @@ describe('IslandApp', () => {
 
     const glow = await screen.findByTestId('edge-glow');
     expect(glow).toHaveAttribute('data-edge', 'right');
-    expect(glow).toHaveTextContent(/Tab A9/);
+    expect(glow).toHaveTextContent('');
+    expect(screen.getByTestId('compact-pill')).toHaveTextContent(/Tab A9/);
     expect(screen.getByTestId('transfer-offer-card')).toHaveTextContent(/Tab A9/);
 
     const chooseBtn = await screen.findByRole('button', { name: /Choose folder…/i });
@@ -890,5 +891,72 @@ describe('IslandApp', () => {
         body: '- [ ] ',
       });
     });
+  });
+
+  it('enforces Upload > Media > Device priority in compact pill with switcher and no overlapping glow badge', async () => {
+    const activeUpload: TransferRecord = {
+      id: 'tx-pri-1',
+      deviceId: 'dev-tab-a9',
+      deviceName: 'Tab A9',
+      edge: 'right',
+      status: 'TRANSFERRING',
+      conflictPolicy: 'keep_both',
+      files: [
+        {
+          fileId: 'f1',
+          relativePath: 'video.mp4',
+          sizeBytes: 1000,
+          mimeType: 'video/mp4',
+          bytesReceived: 450,
+          status: 'TRANSFERRING',
+        },
+      ],
+      totalBytes: 1000,
+      bytesReceived: 450,
+      createdAt: '2026-12-26T10:00:00.000Z',
+      updatedAt: '2026-12-26T10:00:00.000Z',
+    };
+    const mock = createMockBridge({
+      transfers: [activeUpload],
+      media: {
+        playing: true,
+        title: 'Opera Video',
+        artist: 'Creator',
+        album: '',
+        sourceApp: 'Opera',
+        positionMs: 10_000,
+        durationMs: 100_000,
+        thumbnailDataUrl: null,
+        canSeek: true,
+        updatedAt: '2026-12-26T10:00:00.000Z',
+      },
+    });
+    window.islandBridge = mock.bridge;
+
+    const { container } = render(<IslandApp />);
+
+    // Highest priority: Upload shown by default (45%), no overlapping floating badge.
+    expect(await screen.findByText('45%')).toBeInTheDocument();
+    expect(container.querySelector('.ib-edge-glow__badge')).toBeNull();
+
+    // Switch manually to playing Media.
+    fireEvent.click(screen.getByRole('button', { name: 'Show playing media' }));
+    expect(await screen.findByText('Opera Video')).toBeInTheDocument();
+
+    // Switch manually to connected Device.
+    fireEvent.click(screen.getByRole('button', { name: 'Show connected device' }));
+    expect(await screen.findByText('Tab A9')).toBeInTheDocument();
+
+    // A newly arriving upload preempts manual selection back to Upload.
+    mock.emitTransfer({
+      type: 'offer',
+      transfer: {
+        ...activeUpload,
+        id: 'tx-pri-2',
+        status: 'WAITING_DEST',
+        bytesReceived: 0,
+      },
+    });
+    expect(await screen.findByRole('button', { name: 'Review' })).toBeInTheDocument();
   });
 });

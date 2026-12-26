@@ -77,10 +77,10 @@ export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps 
   ).length;
 
   const glowTransfer = incomingOffer ?? activeTransfer;
-  const glowPct =
-    !incomingOffer && activeTransfer && activeTransfer.totalBytes > 0
-      ? (activeTransfer.bytesReceived / activeTransfer.totalBytes) * 100
-      : undefined;
+  const connectedDevice =
+    devices.length > 0
+      ? [...devices].sort((a, b) => (b.lastSeenAt ?? '').localeCompare(a.lastSeenAt ?? ''))[0]!
+      : null;
 
   const notesHasAlert = Boolean(
     notesConfig &&
@@ -267,17 +267,6 @@ export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps 
   return (
     <MotionConfig reducedMotion="user">
       <div className="ib-stage">
-        <AnimatePresence>
-          {glowTransfer && (
-            <EdgeGlow
-              key={`glow-${glowTransfer.id}-${glowTransfer.edge}`}
-              edge={glowTransfer.edge}
-              deviceName={glowTransfer.deviceName}
-              progressPct={glowPct}
-            />
-          )}
-        </AnimatePresence>
-
         <motion.div
           ref={shellRef}
           layout
@@ -292,12 +281,22 @@ export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps 
           onInput={resetIdleTimer}
           onFocusCapture={resetIdleTimer}
         >
+          <AnimatePresence>
+            {glowTransfer && (
+              <EdgeGlow
+                key={`glow-${glowTransfer.id}-${glowTransfer.edge}`}
+                edge={glowTransfer.edge}
+              />
+            )}
+          </AnimatePresence>
+
           {!expanded ? (
             <>
               <CompactPill
                 media={media}
                 activeOffer={incomingOffer}
                 activeTransfer={activeTransfer}
+                connectedDevice={connectedDevice}
                 expanded={expanded}
                 onToggleExpand={() => {
                   setExpanded(true);

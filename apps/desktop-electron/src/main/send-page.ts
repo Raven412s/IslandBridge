@@ -279,14 +279,15 @@ export function renderSendPageHtml(): string {
       <button id="retryBtn" class="btn hidden" type="button">Resume / Retry</button>
       <button id="cancelBtn" class="btn btn-danger hidden" type="button">Cancel</button>
     </div>
-    <div class="muted">Files larger than 256 MB are best sent with the native Android app for disk-streamed SHA-256 hashing.</div>
+    <div class="muted">Streams in 4 MB chunks with low-memory incremental SHA-256 and automatic retry on Wi-Fi hiccups. Keep this tab open until complete.</div>
   </section>
 </div>
 
 <script>
 (function () {
   var STORAGE_KEY = 'islandbridge_send_auth_v1';
-  var CHUNK_SIZE = 8 * 1024 * 1024;
+  var CHUNK_SIZE = 4 * 1024 * 1024;
+  var MAX_CHUNK_RETRIES = 3;
   var auth = loadAuth();
   var selectedEntries = [];
   var activeTransfer = null;
@@ -499,39 +500,118 @@ export function renderSendPageHtml(): string {
     return 'Request failed (' + res.status + ')';
   }
 
-  async function computeSha256(entry, index, totalCount) {
-    if (entry.sha256) return entry.sha256;
-    var file = entry.file;
-    var buffer;
-    if (file.stream && typeof file.stream === 'function') {
-      var reader = file.stream().getReader();
-      var chunks = [];
-      var loaded = 0;
-      while (true) {
-        if (aborted) throw new Error('Cancelled');
-        var step = await reader.read();
-        if (step.done) break;
-        chunks.push(step.value);
-        loaded += step.value.byteLength;
-        var pct = file.size > 0 ? Math.round((loaded / file.size) * 100) : 100;
-        updateEntryUi(entry, 'Hashing ' + pct + '%', pct * 0.2);
-        setStatus(sendStatus, 'Computing SHA-256 (' + (index + 1) + '/' + totalCount + '): ' + pct + '%', '');
+  var SHA256_K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+  ]);
+
+  function createSha256() {
+    var h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+    var h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+    var block = new Uint8Array(64);
+    var blockLen = 0;
+    var totalBytes = 0;
+    var w = new Uint32Array(64);
+
+    function compress(src, off) {
+      for (var i = 0; i < 16; i += 1) {
+        var j = off + i * 4;
+        w[i] = ((src[j] << 24) | (src[j + 1] << 16) | (src[j + 2] << 8) | src[j + 3]) >>> 0;
       }
-      var merged = new Uint8Array(loaded);
-      var cursor = 0;
-      for (var c = 0; c < chunks.length; c += 1) {
-        merged.set(chunks[c], cursor);
-        cursor += chunks[c].byteLength;
+      for (var k = 16; k < 64; k += 1) {
+        var x = w[k - 15];
+        var y = w[k - 2];
+        var s0 = (((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3)) >>> 0;
+        var s1 = (((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10)) >>> 0;
+        w[k] = (w[k - 16] + s0 + w[k - 7] + s1) >>> 0;
       }
-      buffer = merged.buffer;
-    } else {
-      setStatus(sendStatus, 'Computing SHA-256 (' + (index + 1) + '/' + totalCount + ')…', '');
-      buffer = await file.arrayBuffer();
+      var a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+      for (var r = 0; r < 64; r += 1) {
+        var S1 = (((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7))) >>> 0;
+        var ch = ((e & f) ^ ((~e) & g)) >>> 0;
+        var temp1 = (h + S1 + ch + SHA256_K[r] + w[r]) >>> 0;
+        var S0 = (((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10))) >>> 0;
+        var maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+        var temp2 = (S0 + maj) >>> 0;
+        h = g; g = f; f = e; e = (d + temp1) >>> 0;
+        d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+      }
+      h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+      h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
     }
-    var digestBuffer = await crypto.subtle.digest('SHA-256', buffer);
-    entry.sha256 = toHex(digestBuffer);
-    updateEntryUi(entry, 'Hashed • ' + formatBytes(file.size), 20);
-    return entry.sha256;
+
+    return {
+      update: function (bytes) {
+        totalBytes += bytes.byteLength;
+        var pos = 0;
+        if (blockLen > 0) {
+          var take = Math.min(64 - blockLen, bytes.byteLength);
+          block.set(bytes.subarray(0, take), blockLen);
+          blockLen += take;
+          pos += take;
+          if (blockLen === 64) {
+            compress(block, 0);
+            blockLen = 0;
+          }
+        }
+        while (pos + 64 <= bytes.byteLength) {
+          compress(bytes, pos);
+          pos += 64;
+        }
+        if (pos < bytes.byteLength) {
+          block.set(bytes.subarray(pos), 0);
+          blockLen = bytes.byteLength - pos;
+        }
+      },
+      digestHex: function () {
+        var totalBits = totalBytes * 8;
+        var bitHigh = Math.floor(totalBits / 4294967296) >>> 0;
+        var bitLow = (totalBits >>> 0);
+        block[blockLen] = 0x80;
+        blockLen += 1;
+        if (blockLen > 56) {
+          while (blockLen < 64) { block[blockLen] = 0; blockLen += 1; }
+          compress(block, 0);
+          blockLen = 0;
+        }
+        while (blockLen < 56) { block[blockLen] = 0; blockLen += 1; }
+        block[56] = (bitHigh >>> 24) & 0xff; block[57] = (bitHigh >>> 16) & 0xff;
+        block[58] = (bitHigh >>> 8) & 0xff;  block[59] = bitHigh & 0xff;
+        block[60] = (bitLow >>> 24) & 0xff;  block[61] = (bitLow >>> 16) & 0xff;
+        block[62] = (bitLow >>> 8) & 0xff;   block[63] = bitLow & 0xff;
+        compress(block, 0);
+        var out = [h0, h1, h2, h3, h4, h5, h6, h7];
+        var hex = '';
+        for (var i = 0; i < out.length; i += 1) {
+          hex += out[i].toString(16).padStart(8, '0');
+        }
+        return hex;
+      }
+    };
+  }
+
+  function delayMs(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+
+  async function hashFileRange(hasher, file, endOffset, entry, index, totalCount) {
+    var pos = 0;
+    while (pos < endOffset) {
+      if (aborted) throw new Error('Cancelled');
+      var next = Math.min(pos + CHUNK_SIZE, endOffset);
+      var buf = await file.slice(pos, next).arrayBuffer();
+      hasher.update(new Uint8Array(buf));
+      pos = next;
+      var pct = file.size > 0 ? Math.round((pos / file.size) * 100) : 100;
+      setStatus(sendStatus, 'Resuming hash (' + (index + 1) + '/' + totalCount + '): ' + pct + '%', '');
+      updateEntryUi(entry, 'Resuming ' + pct + '%', Math.round((pos / file.size) * 100));
+    }
   }
 
   function closeWs() {
@@ -620,10 +700,6 @@ export function renderSendPageHtml(): string {
     var totalBytes = selectedEntries.reduce(function (sum, e) { return sum + e.file.size; }, 0);
 
     try {
-      for (var i = 0; i < selectedEntries.length; i += 1) {
-        await computeSha256(selectedEntries[i], i, selectedEntries.length);
-      }
-
       var transferId = isResume && activeTransfer ? activeTransfer.transferId : makeId();
       var clientCreatedAt = isResume && activeTransfer ? activeTransfer.clientCreatedAt : new Date().toISOString();
       activeTransfer = { transferId: transferId, clientCreatedAt: clientCreatedAt };
@@ -637,7 +713,6 @@ export function renderSendPageHtml(): string {
             relativePath: e.relativePath,
             sizeBytes: e.file.size,
             mimeType: e.file.type || 'application/octet-stream',
-            sha256: e.sha256,
           };
         }),
         totalBytes: totalBytes,
@@ -678,7 +753,13 @@ export function renderSendPageHtml(): string {
           }
         }
 
+        var hasher = createSha256();
+        if (offset > 0) {
+          await hashFileRange(hasher, entry.file, offset, entry, fi, selectedEntries.length);
+        }
+
         if (entry.file.size === 0) {
+          entry.sha256 = hasher.digestHex();
           updateEntryUi(entry, 'Done', 100);
           continue;
         }
@@ -687,34 +768,64 @@ export function renderSendPageHtml(): string {
           if (aborted) throw new Error('Cancelled');
           var end = Math.min(offset + CHUNK_SIZE, entry.file.size) - 1;
           var slice = entry.file.slice(offset, end + 1);
+          var chunkBytes = new Uint8Array(await slice.arrayBuffer());
           setStatus(sendStatus, 'Uploading ' + (fi + 1) + '/' + selectedEntries.length + ': ' + entry.relativePath, '');
 
-          var putRes = await apiFetch(
-            '/api/transfers/' + encodeURIComponent(transferId) + '/files/' + encodeURIComponent(entry.fileId),
-            {
-              method: 'PUT',
-              headers: {
-                'Content-Range': 'bytes ' + offset + '-' + end + '/' + entry.file.size,
-                'Content-Type': 'application/octet-stream',
-              },
-              body: slice,
+          var attempt = 0;
+          var nextOffset = offset;
+          while (true) {
+            try {
+              var putRes = await apiFetch(
+                '/api/transfers/' + encodeURIComponent(transferId) + '/files/' + encodeURIComponent(entry.fileId),
+                {
+                  method: 'PUT',
+                  headers: {
+                    'Content-Range': 'bytes ' + offset + '-' + end + '/' + entry.file.size,
+                    'Content-Type': 'application/octet-stream',
+                  },
+                  body: chunkBytes,
+                }
+              );
+              if (!putRes.ok) {
+                var errMsg = await parseError(putRes);
+                if (putRes.status >= 500 && attempt < MAX_CHUNK_RETRIES && !aborted) {
+                  attempt += 1;
+                  setStatus(sendStatus, 'Retrying chunk (' + attempt + '/' + MAX_CHUNK_RETRIES + ')…', 'warn');
+                  await delayMs(1000 * attempt);
+                  continue;
+                }
+                throw new Error(errMsg);
+              }
+              var putData = await putRes.json();
+              nextOffset = typeof putData.bytesReceived === 'number' ? putData.bytesReceived : end + 1;
+              break;
+            } catch (chunkErr) {
+              if (aborted || !auth || attempt >= MAX_CHUNK_RETRIES) {
+                throw chunkErr;
+              }
+              attempt += 1;
+              setStatus(sendStatus, 'Wi-Fi hiccup — retrying (' + attempt + '/' + MAX_CHUNK_RETRIES + ')…', 'warn');
+              await delayMs(1000 * attempt);
             }
-          );
-          if (!putRes.ok) {
-            throw new Error(await parseError(putRes));
           }
-          var putData = await putRes.json();
-          offset = typeof putData.bytesReceived === 'number' ? putData.bytesReceived : end + 1;
-          var filePct = 20 + Math.round((offset / entry.file.size) * 80);
+
+          var hashedLen = Math.min(chunkBytes.byteLength, Math.max(0, nextOffset - offset));
+          if (hashedLen > 0) {
+            hasher.update(hashedLen === chunkBytes.byteLength ? chunkBytes : chunkBytes.subarray(0, hashedLen));
+          }
+          offset = nextOffset;
+          var filePct = Math.round((offset / entry.file.size) * 100);
           updateEntryUi(entry, formatBytes(offset) + ' / ' + formatBytes(entry.file.size), filePct);
           var overallPct = totalBytes > 0 ? Math.round(((uploadedBefore + offset) / totalBytes) * 100) : 100;
           overallBar.style.width = overallPct + '%';
         }
 
+        entry.sha256 = hasher.digestHex();
         uploadedBefore += entry.file.size;
         updateEntryUi(entry, 'Uploaded', 100);
       }
 
+      if (aborted) throw new Error('Cancelled');
       setStatus(sendStatus, 'Verifying SHA-256 on laptop…', '');
       var completeRes = await apiFetch('/api/transfers/' + encodeURIComponent(transferId) + '/complete', {
         method: 'POST',

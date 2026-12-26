@@ -119,6 +119,12 @@ export function DropsTab({
                   <div className="ib-progress__fill" style={{ width: `${pct}%` }} />
                 </div>
 
+                {t.files.length === 1 && (
+                  <div className="ib-file-list__name ib-subtle">
+                    {fileNameFromPath(t.files[0]!.relativePath)}
+                  </div>
+                )}
+
                 {t.files.length > 1 && (
                   <div className="ib-file-list">
                     {t.files.slice(0, 4).map((f) => {

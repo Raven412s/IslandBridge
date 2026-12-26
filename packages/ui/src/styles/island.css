@@ -90,51 +90,51 @@
   width: 620px;
 }
 
-/* Directional EdgeGlow overlay (purely visual, never blocks clicks) */
+/* Directional EdgeGlow overlay inset inside the rounded shell (no overlapping floating badge) */
 .ib-edge-glow {
-  position: fixed;
+  position: absolute;
   inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
   pointer-events: none;
-  z-index: 40;
+  z-index: 5;
 }
 
 .ib-edge-glow__rail {
   position: absolute;
   border-radius: 999px;
   background: linear-gradient(180deg, transparent, var(--ib-accent), #7dd3fc, var(--ib-accent), transparent);
-  box-shadow:
-    0 0 24px rgba(56, 189, 248, 0.72),
-    0 0 64px rgba(56, 189, 248, 0.35);
+  box-shadow: 0 0 14px rgba(56, 189, 248, 0.75);
   animation: ib-glow-pulse 1.9s ease-in-out infinite;
 }
 
 .ib-edge-glow[data-edge='left'] .ib-edge-glow__rail {
   left: 0;
-  top: 12%;
-  bottom: 12%;
-  width: 4px;
+  top: 14%;
+  bottom: 14%;
+  width: 3px;
 }
 
 .ib-edge-glow[data-edge='right'] .ib-edge-glow__rail {
   right: 0;
-  top: 12%;
-  bottom: 12%;
-  width: 4px;
+  top: 14%;
+  bottom: 14%;
+  width: 3px;
 }
 
 .ib-edge-glow[data-edge='top'] .ib-edge-glow__rail {
   top: 0;
-  left: 20%;
-  right: 20%;
-  height: 4px;
+  left: 18%;
+  right: 18%;
+  height: 3px;
   background: linear-gradient(90deg, transparent, var(--ib-accent), #7dd3fc, var(--ib-accent), transparent);
 }
 
 .ib-edge-glow[data-edge='bottom'] .ib-edge-glow__rail {
   bottom: 0;
-  left: 20%;
-  right: 20%;
-  height: 4px;
+  left: 18%;
+  right: 18%;
+  height: 3px;
   background: linear-gradient(90deg, transparent, var(--ib-accent), #7dd3fc, var(--ib-accent), transparent);
 }
 
@@ -147,69 +147,32 @@
   left: 0;
   top: 0;
   bottom: 0;
-  width: 110px;
-  background: linear-gradient(90deg, rgba(56, 189, 248, 0.24), transparent);
+  width: 48px;
+  background: linear-gradient(90deg, rgba(56, 189, 248, 0.16), transparent);
 }
 
 .ib-edge-glow[data-edge='right'] .ib-edge-glow__aura {
   right: 0;
   top: 0;
   bottom: 0;
-  width: 110px;
-  background: linear-gradient(270deg, rgba(56, 189, 248, 0.24), transparent);
+  width: 48px;
+  background: linear-gradient(270deg, rgba(56, 189, 248, 0.16), transparent);
 }
 
 .ib-edge-glow[data-edge='top'] .ib-edge-glow__aura {
   top: 0;
   left: 0;
   right: 0;
-  height: 76px;
-  background: linear-gradient(180deg, rgba(56, 189, 248, 0.22), transparent);
+  height: 28px;
+  background: linear-gradient(180deg, rgba(56, 189, 248, 0.16), transparent);
 }
 
 .ib-edge-glow[data-edge='bottom'] .ib-edge-glow__aura {
   bottom: 0;
   left: 0;
   right: 0;
-  height: 76px;
-  background: linear-gradient(0deg, rgba(56, 189, 248, 0.22), transparent);
-}
-
-.ib-edge-glow__badge {
-  position: absolute;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 11px;
-  border-radius: var(--ib-radius-pill);
-  background: rgba(16, 18, 24, 0.92);
-  border: 1px solid var(--ib-accent-border);
-  color: #e0f2fe;
-  font-size: 11.5px;
-  font-weight: 600;
-  letter-spacing: 0.01em;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
-}
-
-.ib-edge-glow[data-edge='left'] .ib-edge-glow__badge {
-  left: 14px;
-  top: 18px;
-}
-
-.ib-edge-glow[data-edge='right'] .ib-edge-glow__badge {
-  right: 14px;
-  top: 18px;
-}
-
-.ib-edge-glow[data-edge='top'] .ib-edge-glow__badge {
-  top: 12px;
-  left: 16px;
-}
-
-.ib-edge-glow[data-edge='bottom'] .ib-edge-glow__badge {
-  bottom: 14px;
-  left: 50%;
-  transform: translateX(-50%);
+  height: 28px;
+  background: linear-gradient(0deg, rgba(56, 189, 248, 0.16), transparent);
 }
 
 @keyframes ib-glow-pulse {
@@ -330,6 +293,41 @@
 
 .ib-pill:hover .ib-pill__quick {
   opacity: 1;
+}
+
+.ib-pill__switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--ib-radius-pill);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--ib-border-soft);
+}
+
+.ib-pill__switch-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--ib-text-subtle);
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.ib-pill__switch-btn:hover {
+  color: var(--ib-text);
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.ib-pill__switch-btn[data-active='true'] {
+  color: #082f49;
+  background: var(--ib-accent);
 }
 
 /* Equalizer animation */

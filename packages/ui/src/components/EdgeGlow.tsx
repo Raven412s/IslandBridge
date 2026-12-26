@@ -1,20 +1,18 @@
 import type { DeviceEdge } from '@islandbridge/shared';
 import { motion } from 'framer-motion';
-import { edgeArrow } from '../utils/format';
 
 export interface EdgeGlowProps {
   edge: DeviceEdge;
-  deviceName: string;
+  deviceName?: string;
   progressPct?: number;
   label?: string;
 }
 
-export function EdgeGlow({ edge, deviceName, progressPct, label }: EdgeGlowProps) {
-  const arrow = edgeArrow(edge);
-  const text =
-    label ??
-    (edge === 'right' ? `${deviceName} ${arrow}` : `${arrow} ${deviceName}`);
-
+/**
+ * Purely visual directional hairline glow inset inside the rounded island shell.
+ * Never renders a separate floating badge that could overlap header tabs or buttons.
+ */
+export function EdgeGlow({ edge }: EdgeGlowProps) {
   return (
     <motion.div
       data-testid="edge-glow"
@@ -28,13 +26,6 @@ export function EdgeGlow({ edge, deviceName, progressPct, label }: EdgeGlowProps
     >
       <div className="ib-edge-glow__aura" />
       <div className="ib-edge-glow__rail" />
-      <div className="ib-edge-glow__badge">
-        <span className="ib-dot" />
-        <span>{text}</span>
-        {typeof progressPct === 'number' && (
-          <span className="ib-subtle">{Math.round(progressPct)}%</span>
-        )}
-      </div>
     </motion.div>
   );
 }

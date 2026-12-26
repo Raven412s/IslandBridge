@@ -592,10 +592,43 @@ describe('LanServer & DiscoveryService', () => {
     expect(String(res.headers['content-type'])).toContain('text/html');
     expect(res.body).toContain('type="file"');
     expect(res.body).toContain('webkitdirectory');
-    expect(res.body).toContain('crypto.subtle.digest');
+    expect(res.body).toContain('createSha256');
+    expect(res.body).not.toContain('crypto.subtle.digest');
     const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(res.body);
     expect(scriptMatch).not.toBeNull();
     expect(() => new vm.Script(scriptMatch![1]!, { filename: 'send-page.js' })).not.toThrow();
+
+    // Verify pure-JS streaming SHA-256 matches Node crypto across boundaries & multi-chunk input.
+    const shaBlockMatch = /var SHA256_K = [\s\S]*?\n  \}\n\n  function delayMs/.exec(scriptMatch![1]!);
+    expect(shaBlockMatch).not.toBeNull();
+    const shaSource = shaBlockMatch![0].replace(/\n\n  function delayMs$/, '');
+    const createSha256 = vm.runInNewContext(`${shaSource}\ncreateSha256;`, {
+      Uint8Array,
+      Uint32Array,
+      Math,
+    }) as () => { update: (bytes: Uint8Array) => void; digestHex: () => string };
+
+    const samples = [
+      Buffer.alloc(0),
+      Buffer.from('a'),
+      Buffer.from('abc'),
+      Buffer.alloc(55, 0x61),
+      Buffer.alloc(56, 0x62),
+      Buffer.alloc(63, 0x63),
+      Buffer.alloc(64, 0x64),
+      Buffer.alloc(65, 0x65),
+      Buffer.from('hello 🌍 islandbridge'),
+      crypto.randomBytes(250 * 1024 + 17),
+    ];
+    for (const sample of samples) {
+      const h = createSha256();
+      // Feed in uneven chunks to verify cross-boundary buffering.
+      for (let i = 0; i < sample.length; i += 1009) {
+        h.update(sample.subarray(i, Math.min(sample.length, i + 1009)));
+      }
+      const expected = crypto.createHash('sha256').update(sample).digest('hex');
+      expect(h.digestHex()).toBe(expected);
+    }
 
     // Verify waitForAcceptance terminates polling and rejects on 401/403/404/409 and missing auth.
     const waitMatch = /function waitForAcceptance[\s\S]*?\n  \}\n\n  async function runTransfer/.exec(
