@@ -14,7 +14,7 @@ import type {
   TransferEvent,
   TransferRecord,
 } from '@islandbridge/shared';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { IslandApp } from '../src';
 
@@ -699,5 +699,133 @@ describe('IslandApp', () => {
     } finally {
       globalThis.FileReader = OriginalFileReader;
     }
+  });
+
+  it('auto-collapses after 20 seconds of idle and resets timer on interaction', async () => {
+    vi.useFakeTimers();
+    try {
+      const mock = createMockBridge();
+      window.islandBridge = mock.bridge;
+
+      render(<IslandApp />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10);
+      });
+
+      fireEvent.click(screen.getByTestId('compact-pill'));
+      expect(screen.getByRole('button', { name: /Collapse island/i })).toBeInTheDocument();
+
+      // Advance 19s — still open.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(19_000);
+      });
+      expect(screen.getByRole('button', { name: /Collapse island/i })).toBeInTheDocument();
+
+      // Activity resets the 20s idle timer.
+      fireEvent.pointerMove(screen.getByRole('tab', { name: /Media/i }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(19_000);
+      });
+      expect(screen.getByRole('button', { name: /Collapse island/i })).toBeInTheDocument();
+
+      // Crossing 20s idle collapses back to compact pill.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_100);
+      });
+      expect(screen.getByTestId('compact-pill')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /Collapse island/i })).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps focusable enabled across all expanded tabs and disables only on collapse', async () => {
+    const mock = createMockBridge({
+      notes: [
+        {
+          id: 'note-focus',
+          title: 'Initial',
+          body: 'Hello',
+          excerpt: 'Hello',
+          pinned: false,
+          createdAt: '2026-12-26T10:00:00.000Z',
+          updatedAt: '2026-12-26T10:00:00.000Z',
+          fileName: 'note-focus.md',
+          extraFrontmatter: {},
+        },
+      ],
+    });
+    window.islandBridge = mock.bridge;
+
+    render(<IslandApp />);
+
+    await waitFor(() => {
+      expect(mock.bridge.setFocusable).toHaveBeenLastCalledWith(false);
+    });
+
+    fireEvent.click(screen.getByTestId('compact-pill'));
+    await waitFor(() => {
+      expect(mock.bridge.setFocusable).toHaveBeenLastCalledWith(true);
+    });
+
+    fireEvent.click(screen.getByRole('tab', { name: /Media/i }));
+    await screen.findByText(/Nothing playing/i);
+    expect(mock.bridge.setFocusable).toHaveBeenLastCalledWith(true);
+
+    fireEvent.click(screen.getByRole('tab', { name: /Notes/i }));
+    const titleInput = await screen.findByRole('textbox', { name: /Note title/i });
+    fireEvent.focus(titleInput);
+    fireEvent.change(titleInput, { target: { value: 'Renamed Note' } });
+    fireEvent.blur(titleInput);
+    // Still expanded — must NOT drop focusable to false while island stays open.
+    expect(mock.bridge.setFocusable).toHaveBeenLastCalledWith(true);
+
+    fireEvent.click(screen.getByRole('button', { name: /Collapse island/i }));
+    await waitFor(() => {
+      expect(mock.bridge.setFocusable).toHaveBeenLastCalledWith(false);
+    });
+
+    // Title rename persisted.
+    await waitFor(() => {
+      expect(mock.bridge.updateNote).toHaveBeenCalledWith('note-focus', {
+        title: 'Renamed Note',
+      });
+    });
+  });
+
+  it('reports untransformed layout box for interactive hit-test rects instead of scaled Framer Motion bounds', async () => {
+    const mock = createMockBridge();
+    window.islandBridge = mock.bridge;
+
+    render(<IslandApp />);
+    const pill = await screen.findByTestId('compact-pill');
+    const shell = pill.parentElement as HTMLElement;
+
+    // Simulate Framer Motion frame-1 CSS scale transform while layout box is already 580x460.
+    Object.defineProperty(shell, 'offsetLeft', { configurable: true, value: 50 });
+    Object.defineProperty(shell, 'offsetTop', { configurable: true, value: 8 });
+    Object.defineProperty(shell, 'offsetWidth', { configurable: true, value: 580 });
+    Object.defineProperty(shell, 'offsetHeight', { configurable: true, value: 460 });
+    Object.defineProperty(shell, 'offsetParent', { configurable: true, value: null });
+    shell.getBoundingClientRect = () =>
+      ({
+        x: 259,
+        y: 8,
+        width: 162,
+        height: 40,
+        top: 8,
+        left: 259,
+        right: 421,
+        bottom: 48,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    fireEvent.click(pill);
+
+    await waitFor(() => {
+      expect(mock.bridge.setInteractiveRects).toHaveBeenLastCalledWith([
+        { x: 46, y: 4, width: 588, height: 468 },
+      ]);
+    });
   });
 });

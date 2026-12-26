@@ -128,6 +128,89 @@ function Convert-ThumbnailToDataUrl {
     }
 }
 
+function Select-ActiveMediaSession {
+    param(
+        [Parameter(Mandatory = $true)] $Manager
+    )
+    $current = $null
+    try {
+        $current = $Manager.GetCurrentSession()
+    } catch {
+        $current = $null
+    }
+
+    $sessions = @()
+    try {
+        $rawSessions = $Manager.GetSessions()
+        if ($null -ne $rawSessions) {
+            foreach ($s in $rawSessions) {
+                if ($null -ne $s) {
+                    $sessions += $s
+                }
+            }
+        }
+    } catch {
+        $sessions = @()
+    }
+
+    if ($sessions.Count -eq 0) {
+        return $current
+    }
+
+    # Prefer actively playing sessions (handles Opera / Opera GX alongside paused Chrome/Spotify).
+    $bestPlaying = $null
+    $bestPlayingUpdated = [DateTimeOffset]::MinValue
+    $bestPlayingIsCurrent = $false
+    foreach ($s in $sessions) {
+        try {
+            $pb = $s.GetPlaybackInfo()
+            if ($null -ne $pb -and $pb.PlaybackStatus -eq $playbackStatusType::Playing) {
+                $tl = $s.GetTimelineProperties()
+                $updated = if ($null -ne $tl -and $tl.LastUpdatedTime.Year -gt 1970) { $tl.LastUpdatedTime } else { [DateTimeOffset]::MinValue }
+                $isCurrent = ($null -ne $current -and $s.SourceAppUserModelId -eq $current.SourceAppUserModelId)
+                if (
+                    $null -eq $bestPlaying -or
+                    $updated -gt $bestPlayingUpdated -or
+                    ($updated -eq $bestPlayingUpdated -and $isCurrent -and -not $bestPlayingIsCurrent)
+                ) {
+                    $bestPlaying = $s
+                    $bestPlayingUpdated = $updated
+                    $bestPlayingIsCurrent = $isCurrent
+                }
+            }
+        } catch {
+            # Skip transient session query failure.
+        }
+    }
+
+    if ($null -ne $bestPlaying) {
+        return $bestPlaying
+    }
+
+    if ($null -ne $current) {
+        return $current
+    }
+
+    return $sessions[0]
+}
+
+function Format-SourceAppName {
+    param([AllowEmptyString()] [string] $RawId)
+    if ([string]::IsNullOrWhiteSpace($RawId)) {
+        return ''
+    }
+    $lower = $RawId.ToLowerInvariant()
+    if ($lower -match 'opera[\s_-]*gx') { return 'Opera GX' }
+    if ($lower -match 'opera') { return 'Opera' }
+    if ($lower -match 'chrome') { return 'Chrome' }
+    if ($lower -match 'msedge|edge') { return 'Edge' }
+    if ($lower -match 'firefox') { return 'Firefox' }
+    if ($lower -match 'brave') { return 'Brave' }
+    if ($lower -match 'spotify') { return 'Spotify' }
+    if ($lower -match 'vlc') { return 'VLC' }
+    return $RawId
+}
+
 function Invoke-MediaCommand {
     param(
         $Manager,
@@ -156,7 +239,7 @@ function Invoke-MediaCommand {
         return 'noop'
     }
     try {
-        $session = $Manager.GetCurrentSession()
+        $session = Select-ActiveMediaSession -Manager $Manager
         if ($null -eq $session) {
             return 'noop'
         }
@@ -279,7 +362,7 @@ while ($running) {
 
             $session = $null
             if ($null -ne $manager) {
-                $session = $manager.GetCurrentSession()
+                $session = Select-ActiveMediaSession -Manager $manager
             }
 
             if ($null -eq $session) {
@@ -299,7 +382,8 @@ while ($running) {
                 $title = if ($null -ne $mediaProps -and $null -ne $mediaProps.Title) { [string]$mediaProps.Title } else { '' }
                 $artist = if ($null -ne $mediaProps -and $null -ne $mediaProps.Artist) { [string]$mediaProps.Artist } else { '' }
                 $album = if ($null -ne $mediaProps -and $null -ne $mediaProps.AlbumTitle) { [string]$mediaProps.AlbumTitle } else { '' }
-                $sourceApp = if ($null -ne $session.SourceAppUserModelId) { [string]$session.SourceAppUserModelId } else { '' }
+                $rawSourceApp = if ($null -ne $session.SourceAppUserModelId) { [string]$session.SourceAppUserModelId } else { '' }
+                $sourceApp = Format-SourceAppName -RawId $rawSourceApp
 
                 $timeline = $session.GetTimelineProperties()
                 $durationMs = [int64]0
@@ -325,11 +409,11 @@ while ($running) {
                     $positionMs = [int64][Math]::Round($rawPosMs)
                 }
 
-                # Only re-encode thumbnail base64 when track identity changes.
-                $trackKey = "$title|$artist|$album"
-                if ($trackKey -ne $lastTrackKey) {
+                # Re-encode thumbnail when track changes or if art arrives slightly after metadata (e.g., Opera/Chrome).
+                $trackKey = "$sourceApp|$title|$artist|$album"
+                if ($trackKey -ne $lastTrackKey -or ($null -eq $lastThumbnailDataUrl -and $trackKey -ne '|||' -and $null -ne $mediaProps -and $null -ne $mediaProps.Thumbnail)) {
                     $lastTrackKey = $trackKey
-                    if ($trackKey -eq '||' -or $null -eq $mediaProps) {
+                    if ($trackKey -eq '|||' -or $null -eq $mediaProps) {
                         $lastThumbnailDataUrl = $null
                     } else {
                         $lastThumbnailDataUrl = Convert-ThumbnailToDataUrl -ThumbnailRef $mediaProps.Thumbnail

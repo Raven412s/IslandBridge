@@ -21,6 +21,12 @@ import { TransferOfferCard } from './TransferOfferCard';
 
 type IslandTab = 'drops' | 'media' | 'notes' | 'settings';
 
+export const IDLE_COLLAPSE_MS = 20_000;
+
+export interface IslandAppProps {
+  idleCollapseMs?: number;
+}
+
 const SPRING = {
   type: 'spring' as const,
   stiffness: 420,
@@ -28,7 +34,7 @@ const SPRING = {
   mass: 0.9,
 };
 
-export function IslandApp() {
+export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps = {}) {
   const {
     bridge,
     transfers,
@@ -53,6 +59,7 @@ export function IslandApp() {
   const [expanded, setExpanded] = useState(false);
   const [activeTab, setActiveTab] = useState<IslandTab>('drops');
   const shellRef = useRef<HTMLDivElement | null>(null);
+  const idleTimerRef = useRef<number | null>(null);
 
   const incomingOffer = transfers.find((t) => t.status === 'WAITING_DEST') ?? null;
   const activeTransfer =
@@ -79,7 +86,7 @@ export function IslandApp() {
         (notesConfig.externalDir && !notesConfig.externalAvailable)),
   );
 
-  useInteractiveRects(shellRef, [
+  const syncInteractiveRects = useInteractiveRects(shellRef, [
     expanded,
     activeTab,
     Boolean(incomingOffer),
@@ -96,11 +103,35 @@ export function IslandApp() {
     [bridge],
   );
 
+  // Keep the window focusable whenever expanded or showing an incoming offer
+  // so tab clicks, chevron collapse, Notes title rename, and typing all work on
+  // the first click without fighting Win32 WS_EX_NOACTIVATE.
   useEffect(() => {
-    if (!expanded || activeTab !== 'notes') {
-      setFocusable(false);
+    setFocusable(expanded || Boolean(incomingOffer));
+  }, [expanded, incomingOffer, setFocusable]);
+
+  const clearIdleTimer = useCallback(() => {
+    if (idleTimerRef.current !== null) {
+      window.clearTimeout(idleTimerRef.current);
+      idleTimerRef.current = null;
     }
-  }, [expanded, activeTab, setFocusable]);
+  }, []);
+
+  const resetIdleTimer = useCallback(() => {
+    clearIdleTimer();
+    if (!expanded || incomingOffer || idleCollapseMs <= 0) {
+      return;
+    }
+    idleTimerRef.current = window.setTimeout(() => {
+      idleTimerRef.current = null;
+      setExpanded(false);
+    }, idleCollapseMs);
+  }, [clearIdleTimer, expanded, incomingOffer, idleCollapseMs]);
+
+  useEffect(() => {
+    resetIdleTimer();
+    return clearIdleTimer;
+  }, [resetIdleTimer, clearIdleTimer, activeTab]);
 
   const handleOpenTab = (tab: IslandTab): void => {
     setActiveTab(tab);
@@ -212,6 +243,14 @@ export function IslandApp() {
           layout
           transition={SPRING}
           className={shellClass}
+          onLayoutAnimationComplete={syncInteractiveRects}
+          onPointerMove={resetIdleTimer}
+          onPointerDown={resetIdleTimer}
+          onClick={resetIdleTimer}
+          onWheel={resetIdleTimer}
+          onKeyDown={resetIdleTimer}
+          onInput={resetIdleTimer}
+          onFocusCapture={resetIdleTimer}
         >
           {!expanded ? (
             <>
@@ -369,7 +408,12 @@ export function IslandApp() {
                         notes={notes}
                         notesConfig={notesConfig}
                         onNotesChange={setNotes}
-                        onFocusChange={setFocusable}
+                        onFocusChange={(focused) => {
+                          if (focused) {
+                            setFocusable(true);
+                            resetIdleTimer();
+                          }
+                        }}
                       />
                     )}
 

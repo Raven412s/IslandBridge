@@ -7,7 +7,7 @@ import type { BrowserWindow, Screen } from 'electron';
 export const ISLAND_WINDOW_WIDTH = 680;
 export const ISLAND_WINDOW_HEIGHT = 560;
 
-const HIT_TEST_POLL_MS = 32;
+const HIT_TEST_POLL_MS = 16;
 const FULLSCREEN_POLL_MS = 2000;
 const MAX_FULLSCREEN_HELPER_RESTARTS = 3;
 
@@ -313,6 +313,8 @@ export class IslandWindowManager {
     } else if (win.isFocused()) {
       win.blur();
     }
+    // Modifying Win32 extended styles via setFocusable can desync WS_EX_TRANSPARENT.
+    this.evaluateHitTest(true);
   }
 
   setFullscreenHide(enabled: boolean): void {
@@ -368,6 +370,7 @@ export class IslandWindowManager {
       this.repositionTopCenter();
       win.setAlwaysOnTop(true, 'screen-saver');
       win.showInactive();
+      this.evaluateHitTest(true);
     }
     this.options.onVisibilityChange?.(true);
     this.syncFullscreenPolling();
@@ -403,6 +406,7 @@ export class IslandWindowManager {
     } finally {
       if (!win.isDestroyed()) {
         win.setAlwaysOnTop(true, 'screen-saver');
+        this.evaluateHitTest(true);
       }
     }
   }
@@ -447,6 +451,7 @@ export class IslandWindowManager {
       width: ISLAND_WINDOW_WIDTH,
       height: ISLAND_WINDOW_HEIGHT,
     });
+    this.evaluateHitTest(true);
   }
 
   private startHitTesting(): void {
@@ -466,7 +471,7 @@ export class IslandWindowManager {
     }
   }
 
-  private evaluateHitTest(): void {
+  private evaluateHitTest(force = false): void {
     const win = this.getWindow();
     const screen = this.screen;
     if (!win || !screen || !win.isVisible()) {
@@ -480,7 +485,7 @@ export class IslandWindowManager {
     const inside = isPointInInteractiveRects(localX, localY, this.interactiveRects);
     const shouldIgnore = !inside;
 
-    if (shouldIgnore !== this.ignoringMouse) {
+    if (force || shouldIgnore !== this.ignoringMouse) {
       this.ignoringMouse = shouldIgnore;
       win.setIgnoreMouseEvents(shouldIgnore, { forward: true });
     }

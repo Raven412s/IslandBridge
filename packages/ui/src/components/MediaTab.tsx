@@ -29,7 +29,7 @@ export function MediaTab({ media, onCommand }: MediaTabProps) {
       <div className="ib-empty">
         <IconMusic size={26} style={{ opacity: 0.55 }} />
         <strong style={{ color: 'var(--ib-text)' }}>Nothing playing</strong>
-        <span>Start playback in Spotify, Chrome, Edge, or VLC to control it from here.</span>
+        <span>Start playback in Spotify, Opera, Chrome, Edge, or VLC to control it from here.</span>
       </div>
     );
   }

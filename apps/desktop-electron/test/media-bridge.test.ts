@@ -442,4 +442,26 @@ describe('MediaBridge', () => {
 
     bridge.stop();
   });
+
+  it('gsmtc-bridge.ps1 parses cleanly in PowerShell 5.1, scans GetSessions() for playing apps, and recognizes Opera', async () => {
+    const fs = await import('node:fs/promises');
+    const path = await import('node:path');
+    const { execFileSync } = await import('node:child_process');
+    const scriptPath = path.resolve(import.meta.dirname, '../resources/gsmtc-bridge.ps1');
+    const source = await fs.readFile(scriptPath, 'utf8');
+
+    expect(source).toContain('GetSessions()');
+    expect(source).toContain('Select-ActiveMediaSession');
+    expect(source).toMatch(/opera/i);
+
+    if (process.platform === 'win32') {
+      const checkCmd =
+        `$tokens = $null; $errors = $null; ` +
+        `[void][System.Management.Automation.Language.Parser]::ParseFile('${scriptPath.replaceAll("'", "''")}', [ref]$tokens, [ref]$errors); ` +
+        `if ($errors -and $errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }`;
+      execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', checkCmd], {
+        stdio: 'pipe',
+      });
+    }
+  });
 });
