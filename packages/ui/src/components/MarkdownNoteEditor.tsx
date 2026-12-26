@@ -140,14 +140,15 @@ function renderInline(
 }
 
 function toggleChecklistLine(body: string, lineIndex: number): string {
-  const lines = body.split('\n');
+  const eol = body.includes('\r\n') ? '\r\n' : '\n';
+  const lines = body.split(/\r?\n/);
   const line = lines[lineIndex];
   if (line === undefined) return body;
   const match = line.match(/^(\s*[-*]\s+\[)([ xX])(\]\s*.*)$/);
   if (!match) return body;
   const nextMark = match[2] === ' ' ? 'x' : ' ';
   lines[lineIndex] = `${match[1]}${nextMark}${match[3]}`;
-  return lines.join('\n');
+  return lines.join(eol);
 }
 
 function renderMarkdownBlocks(
@@ -155,7 +156,7 @@ function renderMarkdownBlocks(
   onToggleCheck: (lineIndex: number) => void,
   readAttachmentDataUrl: (relPath: string) => Promise<string | null>,
 ): ReactNode[] {
-  const lines = body.split('\n');
+  const lines = body.split(/\r?\n/);
   const blocks: ReactNode[] = [];
   let i = 0;
 

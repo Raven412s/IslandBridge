@@ -450,4 +450,137 @@ describe('IslandApp', () => {
       expect(mock.bridge.updateDeviceEdge).toHaveBeenCalledWith('dev-tab-a9', 'right');
     });
   });
+
+  it('batches rapid note typing into a single debounced updateNote call', async () => {
+    const mock = createMockBridge({ notes: [] });
+    window.islandBridge = mock.bridge;
+
+    render(<IslandApp />);
+
+    fireEvent.click(await screen.findByTestId('compact-pill'));
+    fireEvent.click(await screen.findByRole('tab', { name: /Notes/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /New note/i }));
+
+    const editor = await screen.findByRole('textbox', { name: /Note body/i });
+    fireEvent.change(editor, { target: { value: 'H' } });
+    fireEvent.change(editor, { target: { value: 'He' } });
+    fireEvent.change(editor, { target: { value: 'Hel' } });
+    fireEvent.change(editor, { target: { value: 'Hell' } });
+    fireEvent.change(editor, { target: { value: 'Hello' } });
+
+    expect(mock.bridge.updateNote).not.toHaveBeenCalled();
+
+    await waitFor(
+      () => {
+        expect(mock.bridge.updateNote).toHaveBeenCalledTimes(1);
+        expect(mock.bridge.updateNote).toHaveBeenCalledWith('note-1', { body: 'Hello' });
+      },
+      { timeout: 1000 },
+    );
+  });
+
+  it('renders and toggles CRLF Markdown headings and checklists while preserving CRLF', async () => {
+    const crlfNote: NoteDocument = {
+      id: 'note-crlf',
+      title: 'Windows Note',
+      body: '# Title\r\n- [ ] Task\r\n',
+      excerpt: '# Title',
+      pinned: false,
+      createdAt: '2026-12-26T10:00:00.000Z',
+      updatedAt: '2026-12-26T10:00:00.000Z',
+      fileName: 'note-crlf.md',
+      extraFrontmatter: {},
+    };
+    const mock = createMockBridge({ notes: [crlfNote] });
+    window.islandBridge = mock.bridge;
+
+    render(<IslandApp />);
+
+    fireEvent.click(await screen.findByTestId('compact-pill'));
+    fireEvent.click(await screen.findByRole('tab', { name: /Notes/i }));
+
+    expect(await screen.findByRole('heading', { level: 1, name: 'Title' })).toBeInTheDocument();
+    const checkbox = await screen.findByRole('checkbox', { name: 'Task' });
+    expect(checkbox).not.toBeChecked();
+
+    fireEvent.click(checkbox);
+
+    await waitFor(() => {
+      expect(mock.bridge.updateNote).toHaveBeenCalledWith('note-crlf', {
+        body: '# Title\r\n- [x] Task\r\n',
+      });
+    });
+  });
+
+  it('hydrates remaining slices via Promise.allSettled when one IPC call rejects', async () => {
+    const mock = createMockBridge({
+      media: {
+        playing: true,
+        title: 'Still Hydrated',
+        artist: 'Artist',
+        album: 'Album',
+        sourceApp: 'Spotify',
+        positionMs: 10_000,
+        durationMs: 120_000,
+        thumbnailDataUrl: null,
+        canSeek: true,
+        updatedAt: '2026-12-26T10:00:00.000Z',
+      },
+    });
+    vi.mocked(mock.bridge.getNetworkDiagnostics).mockRejectedValueOnce(
+      new Error('diagnostics unavailable'),
+    );
+    window.islandBridge = mock.bridge;
+
+    render(<IslandApp />);
+
+    expect(await screen.findByText('Still Hydrated')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('compact-pill'));
+    fireEvent.click(await screen.findByRole('tab', { name: /Devices|Settings/i }));
+
+    expect(await screen.findByRole('img', { name: /Pairing QR/i })).toBeInTheDocument();
+  });
+
+  it('does not re-fetch attachment image data URLs across note body keystrokes', async () => {
+    const imgDataUrl =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const noteWithImg: NoteDocument = {
+      id: 'note-img',
+      title: 'Screenshot Note',
+      body: '![shot](attachments/shot.png)',
+      excerpt: 'shot',
+      pinned: false,
+      createdAt: '2026-12-26T10:00:00.000Z',
+      updatedAt: '2026-12-26T10:00:00.000Z',
+      fileName: 'note-img.md',
+      extraFrontmatter: {},
+    };
+    const mock = createMockBridge({ notes: [noteWithImg] });
+    vi.mocked(mock.bridge.readAttachmentDataUrl).mockResolvedValue(imgDataUrl);
+    window.islandBridge = mock.bridge;
+
+    render(<IslandApp />);
+
+    fireEvent.click(await screen.findByTestId('compact-pill'));
+    fireEvent.click(await screen.findByRole('tab', { name: /Notes/i }));
+
+    const img = await screen.findByRole('img', { name: 'shot' });
+    expect(img).toHaveAttribute('src', imgDataUrl);
+    expect(mock.bridge.readAttachmentDataUrl).toHaveBeenCalledTimes(1);
+
+    const editor = screen.getByRole('textbox', { name: /Note body/i });
+    fireEvent.change(editor, { target: { value: '![shot](attachments/shot.png)\nLine 1' } });
+    fireEvent.change(editor, { target: { value: '![shot](attachments/shot.png)\nLine 12' } });
+    fireEvent.change(editor, { target: { value: '![shot](attachments/shot.png)\nLine 123' } });
+
+    await waitFor(
+      () => {
+        expect(mock.bridge.updateNote).toHaveBeenCalledTimes(1);
+      },
+      { timeout: 1000 },
+    );
+
+    expect(mock.bridge.readAttachmentDataUrl).toHaveBeenCalledTimes(1);
+  });
 });

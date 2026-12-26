@@ -165,7 +165,7 @@ export function useIslandBridge(): IslandBridgeState {
           initialPairing,
           initialDiag,
           initialFavorites,
-        ] = await Promise.all([
+        ] = await Promise.allSettled([
           bridge.listTransfers(),
           bridge.listDevices(),
           bridge.getMediaState(),
@@ -177,16 +177,14 @@ export function useIslandBridge(): IslandBridgeState {
         ]);
 
         if (cancelled) return;
-        setTransfers(initialTransfers);
-        setDevices(initialDevices);
-        setMedia(initialMedia);
-        setNotes(sortNotes(initialNotes));
-        setNotesConfig(initialNotesConfig);
-        setPairing(initialPairing);
-        setDiagnostics(initialDiag);
-        setFavorites(initialFavorites);
-      } catch {
-        // Keep defaults so UI stays responsive if a single call fails
+        if (initialTransfers.status === 'fulfilled') setTransfers(initialTransfers.value);
+        if (initialDevices.status === 'fulfilled') setDevices(initialDevices.value);
+        if (initialMedia.status === 'fulfilled') setMedia(initialMedia.value);
+        if (initialNotes.status === 'fulfilled') setNotes(sortNotes(initialNotes.value));
+        if (initialNotesConfig.status === 'fulfilled') setNotesConfig(initialNotesConfig.value);
+        if (initialPairing.status === 'fulfilled') setPairing(initialPairing.value);
+        if (initialDiag.status === 'fulfilled') setDiagnostics(initialDiag.value);
+        if (initialFavorites.status === 'fulfilled') setFavorites(initialFavorites.value);
       } finally {
         if (!cancelled) setReady(true);
       }

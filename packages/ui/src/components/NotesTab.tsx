@@ -71,11 +71,14 @@ export function NotesTab({
     }
   }, [bridge, onNotesChange]);
 
+  const flushRef = useRef<() => Promise<void>>(flushPendingSave);
+  flushRef.current = flushPendingSave;
+
   useEffect(() => {
     return () => {
-      void flushPendingSave();
+      void flushRef.current();
     };
-  }, [flushPendingSave]);
+  }, []);
 
   const filteredNotes = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -125,10 +128,10 @@ export function NotesTab({
     }
 
     if (immediate) {
-      void flushPendingSave();
+      void flushRef.current();
     } else {
       saveTimerRef.current = window.setTimeout(() => {
-        void flushPendingSave();
+        void flushRef.current();
       }, 220);
     }
   };
@@ -208,6 +211,23 @@ export function NotesTab({
       setActiveDoc(restored);
     }
   };
+
+  const readAttachmentDataUrl = useCallback(
+    async (relPath: string): Promise<string | null> => {
+      if (!bridge) return null;
+      return bridge.readAttachmentDataUrl(relPath);
+    },
+    [bridge],
+  );
+
+  const handleSaveAttachment = useCallback(
+    async (mime: string, base64: string): Promise<string | null> => {
+      if (!bridge || !activeDoc?.id) return null;
+      const saved = await bridge.saveAttachment(activeDoc.id, mime, base64);
+      return saved.relPath;
+    },
+    [bridge, activeDoc?.id],
+  );
 
   const syncChip = (() => {
     if (!notesConfig) return null;
@@ -335,15 +355,8 @@ export function NotesTab({
               onTogglePin={handleTogglePin}
               onDelete={() => void handleDelete()}
               onFocusChange={onFocusChange}
-              onSaveAttachment={async (mime, base64) => {
-                if (!bridge) return null;
-                const saved = await bridge.saveAttachment(activeDoc.id, mime, base64);
-                return saved.relPath;
-              }}
-              readAttachmentDataUrl={async (relPath) => {
-                if (!bridge) return null;
-                return bridge.readAttachmentDataUrl(relPath);
-              }}
+              onSaveAttachment={handleSaveAttachment}
+              readAttachmentDataUrl={readAttachmentDataUrl}
             />
           ) : (
             <div className="ib-empty" style={{ padding: '38px 12px' }}>

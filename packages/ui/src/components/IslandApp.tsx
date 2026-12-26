@@ -368,7 +368,7 @@ export function IslandApp() {
                         bridge={bridge}
                         notes={notes}
                         notesConfig={notesConfig}
-                        onNotesChange={(updater) => setNotes(updater)}
+                        onNotesChange={setNotes}
                         onFocusChange={setFocusable}
                       />
                     )}
