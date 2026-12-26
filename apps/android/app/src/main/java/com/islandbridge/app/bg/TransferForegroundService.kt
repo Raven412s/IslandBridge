@@ -19,9 +19,16 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 class TransferForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val stateLock = Any()
+    private val rerunRequested = AtomicBoolean(false)
+    private val pendingRetryIds = LinkedHashSet<String>()
+    private var pendingClearGates = false
+
+    @Volatile
     private var activeJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -41,7 +48,10 @@ class TransferForegroundService : Service() {
                             app.transferEngine.pauseTransfer(targetId)
                         }
                     } finally {
-                        if (activeJob?.isActive != true) {
+                        val idle = synchronized(stateLock) {
+                            activeJob?.isActive != true && !rerunRequested.get()
+                        }
+                        if (idle) {
                             stopForegroundAndSelf(app)
                         }
                     }
@@ -57,7 +67,10 @@ class TransferForegroundService : Service() {
                             app.transferEngine.cancelTransfer(targetId)
                         }
                     } finally {
-                        if (activeJob?.isActive != true) {
+                        val idle = synchronized(stateLock) {
+                            activeJob?.isActive != true && !rerunRequested.get()
+                        }
+                        if (idle) {
                             stopForegroundAndSelf(app)
                         }
                     }
@@ -74,68 +87,117 @@ class TransferForegroundService : Service() {
                 app.isForegroundServiceRunning = true
                 TransferNotifications.cancelWaiting(this)
 
-                if (activeJob?.isActive == true) {
+                synchronized(stateLock) {
                     if (transferId != null) {
-                        serviceScope.launch {
-                            app.prepareTransferForRetry(transferId)
-                        }
+                        pendingRetryIds.add(transferId)
+                    } else {
+                        pendingClearGates = true
                     }
-                    return START_NOT_STICKY
-                }
-
-                activeJob = serviceScope.launch {
-                    try {
-                        if (transferId != null) {
-                            app.prepareTransferForRetry(transferId)
-                        } else {
-                            app.clearPendingRetryGates(resetRetryCount = false)
-                        }
-                        TransferScheduler.cancelAll(app)
-
-                        while (isActive) {
-                            val outcome = app.withTransferMutex {
-                                app.transferEngine.processNextPending()
-                            }
-                            when (outcome) {
-                                is TransferRunOutcome.IDLE -> break
-
-                                is TransferRunOutcome.COMPLETED -> {
-                                    TransferNotifications.showCompleted(
-                                        app,
-                                        outcome.fileCount,
-                                        outcome.totalBytes,
-                                    )
-                                }
-
-                                is TransferRunOutcome.OFFLINE -> {
-                                    app.handleOfflineOutcome(
-                                        transferId = outcome.transferId,
-                                        reason = outcome.reason,
-                                        fromRetryWorker = false,
-                                    )
-                                    break
-                                }
-
-                                is TransferRunOutcome.FAILED -> {
-                                    app.handleFailedOutcome(outcome.transferId, outcome.reason)
-                                    break
-                                }
-
-                                is TransferRunOutcome.PAUSED,
-                                is TransferRunOutcome.WAITING,
-                                -> break
-                            }
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        TransferScheduler.enqueueImmediate(app)
-                    } finally {
-                        activeJob = null
-                        stopForegroundAndSelf(app)
+                    rerunRequested.set(true)
+                    if (activeJob?.isActive != true) {
+                        activeJob = launchDrainLoop(app)
                     }
                 }
                 return START_NOT_STICKY
+            }
+        }
+    }
+
+    private fun launchDrainLoop(app: IslandBridgeApp): Job = serviceScope.launch {
+        val selfJob = coroutineContext[Job]
+        try {
+            while (isActive) {
+                val (retryIds, shouldClearGates) = synchronized(stateLock) {
+                    rerunRequested.set(false)
+                    val ids = pendingRetryIds.toList()
+                    pendingRetryIds.clear()
+                    val clear = pendingClearGates
+                    pendingClearGates = false
+                    ids to clear
+                }
+
+                TransferScheduler.cancelAll(app)
+                app.withTransferMutex {
+                    for (id in retryIds) {
+                        app.prepareTransferForRetry(id)
+                    }
+                    if (shouldClearGates) {
+                        app.clearPendingRetryGates(resetRetryCount = false)
+                    }
+                }
+
+                var stopAfterPass = false
+                while (isActive && !stopAfterPass) {
+                    val outcome = app.withTransferMutex {
+                        app.transferEngine.processNextPending()
+                    }
+                    when (outcome) {
+                        is TransferRunOutcome.IDLE -> stopAfterPass = true
+
+                        is TransferRunOutcome.COMPLETED -> {
+                            TransferNotifications.showCompleted(
+                                app,
+                                outcome.fileCount,
+                                outcome.totalBytes,
+                            )
+                        }
+
+                        is TransferRunOutcome.OFFLINE -> {
+                            app.withTransferMutex {
+                                app.handleOfflineOutcome(
+                                    transferId = outcome.transferId,
+                                    reason = outcome.reason,
+                                    fromRetryWorker = false,
+                                )
+                            }
+                            stopAfterPass = true
+                        }
+
+                        is TransferRunOutcome.FAILED -> {
+                            app.withTransferMutex {
+                                app.handleFailedOutcome(outcome.transferId, outcome.reason)
+                            }
+                            stopAfterPass = true
+                        }
+
+                        is TransferRunOutcome.PAUSED,
+                        is TransferRunOutcome.WAITING,
+                        -> stopAfterPass = true
+                    }
+                }
+
+                val keepGoing = synchronized(stateLock) {
+                    if (rerunRequested.get()) {
+                        true
+                    } else {
+                        if (activeJob === selfJob) {
+                            activeJob = null
+                        }
+                        false
+                    }
+                }
+                if (!keepGoing) break
+            }
+        } catch (e: CancellationException) {
+            synchronized(stateLock) {
+                if (activeJob === selfJob) {
+                    activeJob = null
+                }
+            }
+            throw e
+        } catch (_: Exception) {
+            synchronized(stateLock) {
+                if (activeJob === selfJob) {
+                    activeJob = null
+                }
+            }
+            TransferScheduler.enqueueImmediate(app)
+        } finally {
+            val shouldStop = synchronized(stateLock) {
+                activeJob == null && !rerunRequested.get()
+            }
+            if (shouldStop) {
+                stopForegroundAndSelf(app)
             }
         }
     }
