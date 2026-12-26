@@ -48,11 +48,17 @@ class TransferWorker(
 
                 is TransferRunOutcome.FAILED -> {
                     app.handleFailedOutcome(outcome.transferId, outcome.reason)
+                    if (shouldEnqueueFollowUp(outcome) && app.hasReadyPendingTransfer()) {
+                        TransferScheduler.enqueueFollowUp(app)
+                    }
                     Result.success()
                 }
 
                 is TransferRunOutcome.PAUSED -> {
                     TransferNotifications.cancelProgress(app)
+                    if (shouldEnqueueFollowUp(outcome) && app.hasReadyPendingTransfer()) {
+                        TransferScheduler.enqueueFollowUp(app)
+                    }
                     Result.success()
                 }
 
@@ -67,5 +73,17 @@ class TransferWorker(
 
     companion object {
         const val KEY_FROM_RETRY = "from_retry"
+
+        internal fun shouldEnqueueFollowUp(outcome: TransferRunOutcome): Boolean = when (outcome) {
+            is TransferRunOutcome.COMPLETED,
+            is TransferRunOutcome.FAILED,
+            is TransferRunOutcome.PAUSED,
+            -> true
+
+            is TransferRunOutcome.IDLE,
+            is TransferRunOutcome.OFFLINE,
+            is TransferRunOutcome.WAITING,
+            -> false
+        }
     }
 }

@@ -132,8 +132,6 @@ class TransferForegroundService : Service() {
                         app.transferEngine.processNextPending()
                     }
                     when (outcome) {
-                        is TransferRunOutcome.IDLE -> stopAfterPass = true
-
                         is TransferRunOutcome.COMPLETED -> {
                             TransferNotifications.showCompleted(
                                 app,
@@ -150,20 +148,20 @@ class TransferForegroundService : Service() {
                                     fromRetryWorker = false,
                                 )
                             }
-                            stopAfterPass = true
                         }
 
                         is TransferRunOutcome.FAILED -> {
                             app.withTransferMutex {
                                 app.handleFailedOutcome(outcome.transferId, outcome.reason)
                             }
-                            stopAfterPass = true
                         }
 
+                        is TransferRunOutcome.IDLE,
                         is TransferRunOutcome.PAUSED,
                         is TransferRunOutcome.WAITING,
-                        -> stopAfterPass = true
+                        -> Unit
                     }
+                    stopAfterPass = shouldStopDrainLoop(outcome)
                 }
 
                 val keepGoing = synchronized(stateLock) {
@@ -231,9 +229,13 @@ class TransferForegroundService : Service() {
 
     private fun enterForeground(transferId: String?, app: IslandBridgeApp): Boolean {
         val laptopName = app.pairStore.getPairing()?.laptopName ?: "laptop"
+        val notificationTransferId = resolveForegroundNotificationTransferId(
+            activeTransferId = app.activeTransferId,
+            requestedTransferId = transferId,
+        )
         val notification = TransferNotifications.buildProgressNotification(
             context = this,
-            transferId = transferId,
+            transferId = notificationTransferId,
             title = "Transferring to $laptopName",
             detail = "Preparing transfer...",
             indeterminate = true,
@@ -294,6 +296,23 @@ class TransferForegroundService : Service() {
         const val ACTION_PAUSE = "com.islandbridge.app.action.PAUSE"
         const val ACTION_CANCEL = "com.islandbridge.app.action.CANCEL"
         const val EXTRA_TRANSFER_ID = "transfer_id"
+
+        internal fun resolveForegroundNotificationTransferId(
+            activeTransferId: String?,
+            requestedTransferId: String?,
+        ): String? = activeTransferId ?: requestedTransferId
+
+        internal fun shouldStopDrainLoop(outcome: TransferRunOutcome): Boolean = when (outcome) {
+            is TransferRunOutcome.IDLE,
+            is TransferRunOutcome.OFFLINE,
+            is TransferRunOutcome.WAITING,
+            -> true
+
+            is TransferRunOutcome.COMPLETED,
+            is TransferRunOutcome.FAILED,
+            is TransferRunOutcome.PAUSED,
+            -> false
+        }
 
         fun start(context: Context, transferId: String? = null) {
             val intent = Intent(context, TransferForegroundService::class.java).apply {

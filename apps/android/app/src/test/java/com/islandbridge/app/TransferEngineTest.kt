@@ -51,7 +51,9 @@ import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
 import java.io.EOFException
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
+import java.io.InputStream
 import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
@@ -998,6 +1000,289 @@ class TransferEngineTest {
         assertEquals(TransferState.QUEUED, repo.getById("tx-eof")!!.transfer.state)
         assertTrue("Snapshot must be preserved on transport EOFException", snap.exists())
         assertEquals(snap.absolutePath, repo.getById("tx-eof")!!.files.first().snapshotPath)
+    }
+
+    @Test
+    fun openInputFileNotFoundTransitionsToFailedWithoutRetry() = runTest {
+        val snap = createSnapshotFile("tx-fnf", "f1", "snap-data".toByteArray(Charsets.UTF_8))
+        val putAttempts = AtomicInteger(0)
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when {
+                    request.path?.startsWith("/ws") == true -> MockResponse().setResponseCode(404)
+                    request.method == "POST" && request.path == "/api/transfers/offer" ->
+                        MockResponse().setResponseCode(201).setBody("""{"transferId":"tx-fnf","status":"ACCEPTED"}""")
+
+                    request.method == "HEAD" && request.path == "/api/transfers/tx-fnf/files/f1" ->
+                        MockResponse().setResponseCode(404)
+
+                    request.method == "PUT" -> {
+                        putAttempts.incrementAndGet()
+                        MockResponse().setResponseCode(200).setBody("""{"bytesReceived":0}""")
+                    }
+
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val repo = InMemoryQueueRepository(
+            buildTransfer(
+                "tx-fnf",
+                listOf(
+                    TransferFileEntity(
+                        transferId = "tx-fnf",
+                        fileId = "f1",
+                        relativePath = "missing.jpg",
+                        mimeType = "image/jpeg",
+                        sizeBytes = 1024L,
+                        uriString = "content://media/external/images/media/999",
+                        snapshotPath = snap.absolutePath,
+                    ),
+                ),
+            ),
+        )
+        val failedEvents = CopyOnWriteArrayList<String>()
+        val engine = TransferEngine(
+            repo = repo,
+            snapshotter = unlimitedSnapshotter(),
+            connector = onlineConnector(),
+            openInput = { throw FileNotFoundException("Missing source URI for ${it.relativePath}") },
+            callbacks = object : TransferCallbacks {
+                override fun onFailed(transferId: String, reason: String) {
+                    failedEvents.add("$transferId:$reason")
+                }
+            },
+        )
+
+        val outcome = engine.processNextPending()
+        assertTrue("Expected FAILED on FileNotFoundException, got $outcome", outcome is TransferRunOutcome.FAILED)
+        val reason = (outcome as TransferRunOutcome.FAILED).reason
+        assertTrue(reason.contains("Missing source URI"))
+        assertEquals(0, putAttempts.get())
+
+        val saved = repo.getById("tx-fnf")!!
+        assertEquals(TransferState.FAILED, saved.transfer.state)
+        assertEquals(reason, saved.transfer.errorMessage)
+        assertEquals(TransferState.FAILED, saved.files.first().state)
+        assertEquals(reason, saved.files.first().errorMessage)
+        assertTrue("Snapshot must be preserved on source FileNotFoundException", snap.exists())
+        assertEquals(listOf("tx-fnf:$reason"), failedEvents)
+        assertEquals(TransferRunOutcome.IDLE, engine.processNextPending())
+    }
+
+    @Test
+    fun openInputSecurityExceptionTransitionsToFailedWithoutEscaping() = runTest {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when {
+                    request.path?.startsWith("/ws") == true -> MockResponse().setResponseCode(404)
+                    request.method == "POST" && request.path == "/api/transfers/offer" ->
+                        MockResponse().setResponseCode(201).setBody("""{"transferId":"tx-sec","status":"ACCEPTED"}""")
+
+                    request.method == "HEAD" && request.path == "/api/transfers/tx-sec/files/f1" ->
+                        MockResponse().setResponseCode(404)
+
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val repo = InMemoryQueueRepository(
+            buildTransfer(
+                "tx-sec",
+                listOf(
+                    TransferFileEntity(
+                        transferId = "tx-sec",
+                        fileId = "f1",
+                        relativePath = "revoked.png",
+                        mimeType = "image/png",
+                        sizeBytes = 512L,
+                        uriString = "content://com.android.providers.media.documents/document/image%3A1",
+                    ),
+                ),
+            ),
+        )
+        val failedEvents = CopyOnWriteArrayList<String>()
+        val engine = TransferEngine(
+            repo = repo,
+            snapshotter = unlimitedSnapshotter(),
+            connector = onlineConnector(),
+            openInput = { throw SecurityException("Permission Denial: reading requires grant") },
+            callbacks = object : TransferCallbacks {
+                override fun onFailed(transferId: String, reason: String) {
+                    failedEvents.add("$transferId:$reason")
+                }
+            },
+        )
+
+        val outcome = engine.processNextPending()
+        assertTrue("Expected FAILED on SecurityException, got $outcome", outcome is TransferRunOutcome.FAILED)
+        val reason = (outcome as TransferRunOutcome.FAILED).reason
+        assertTrue(reason.contains("Permission Denial"))
+
+        val saved = repo.getById("tx-sec")!!
+        assertEquals(TransferState.FAILED, saved.transfer.state)
+        assertEquals(reason, saved.transfer.errorMessage)
+        assertEquals(TransferState.FAILED, saved.files.first().state)
+        assertEquals(reason, saved.files.first().errorMessage)
+        assertEquals(listOf("tx-sec:$reason"), failedEvents)
+        assertEquals(TransferRunOutcome.IDLE, engine.processNextPending())
+    }
+
+    @Test
+    fun sourceReadSecurityExceptionMidStreamTransitionsToFailed() = runTest {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when {
+                    request.path?.startsWith("/ws") == true -> MockResponse().setResponseCode(404)
+                    request.method == "POST" && request.path == "/api/transfers/offer" ->
+                        MockResponse().setResponseCode(201).setBody("""{"transferId":"tx-read-sec","status":"ACCEPTED"}""")
+
+                    request.method == "HEAD" && request.path == "/api/transfers/tx-read-sec/files/f1" ->
+                        MockResponse().setResponseCode(404)
+
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val repo = InMemoryQueueRepository(
+            buildTransfer(
+                "tx-read-sec",
+                listOf(
+                    TransferFileEntity(
+                        transferId = "tx-read-sec",
+                        fileId = "f1",
+                        relativePath = "partial.mp4",
+                        mimeType = "video/mp4",
+                        sizeBytes = 256L,
+                        uriString = "content://media/external/video/media/42",
+                    ),
+                ),
+            ),
+        )
+        val engine = TransferEngine(
+            repo = repo,
+            snapshotter = unlimitedSnapshotter(),
+            connector = onlineConnector(),
+            openInput = {
+                object : InputStream() {
+                    override fun read(): Int = throw SecurityException("Grant revoked mid-read")
+                    override fun read(b: ByteArray, off: Int, len: Int): Int =
+                        throw SecurityException("Grant revoked mid-read")
+                }
+            },
+        )
+
+        val outcome = engine.runTransfer("tx-read-sec")
+        assertTrue(outcome is TransferRunOutcome.FAILED)
+        assertEquals("Grant revoked mid-read", (outcome as TransferRunOutcome.FAILED).reason)
+        val saved = repo.getById("tx-read-sec")!!
+        assertEquals(TransferState.FAILED, saved.transfer.state)
+        assertEquals(TransferState.FAILED, saved.files.first().state)
+    }
+
+    @Test
+    fun processNextPendingDrainsSubsequentQueuedAfterFailureAndPause() = runTest {
+        val payload2 = "second-transfer".toByteArray(Charsets.UTF_8)
+        val payload3 = "third-transfer".toByteArray(Charsets.UTF_8)
+        val snap2 = createSnapshotFile("tx-2", "f2", payload2)
+        val snap3 = createSnapshotFile("tx-3", "f3", payload3)
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path ?: ""
+                return when {
+                    path.startsWith("/ws") -> MockResponse().setResponseCode(404)
+                    request.method == "POST" && path == "/api/transfers/offer" -> {
+                        val body = request.body.readUtf8()
+                        val tid = Json.parseToJsonElement(body).jsonObject["transferId"]!!.jsonPrimitive.content
+                        MockResponse().setResponseCode(201).setBody("""{"transferId":"$tid","status":"ACCEPTED"}""")
+                    }
+
+                    request.method == "HEAD" -> MockResponse().setResponseCode(404)
+
+                    request.method == "PUT" -> {
+                        val len = request.body.readByteArray().size
+                        MockResponse().setResponseCode(200).setBody("""{"bytesReceived":$len}""")
+                    }
+
+                    request.method == "POST" && path.endsWith("/complete") -> {
+                        val tid = path.removePrefix("/api/transfers/").removeSuffix("/complete")
+                        MockResponse().setResponseCode(200).setBody("""{"id":"$tid","status":"COMPLETED"}""")
+                    }
+
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val repo = InMemoryQueueRepository(
+            buildTransfer(
+                "tx-1-missing",
+                listOf(
+                    TransferFileEntity(
+                        transferId = "tx-1-missing",
+                        fileId = "f1",
+                        relativePath = "gone.jpg",
+                        mimeType = "image/jpeg",
+                        sizeBytes = 64L,
+                        uriString = "content://media/external/images/media/404",
+                    ),
+                ),
+            ),
+            buildTransfer(
+                "tx-2",
+                listOf(
+                    TransferFileEntity(
+                        transferId = "tx-2",
+                        fileId = "f2",
+                        relativePath = "ok2.txt",
+                        mimeType = "text/plain",
+                        sizeBytes = payload2.size.toLong(),
+                        snapshotPath = snap2.absolutePath,
+                    ),
+                ),
+            ),
+            buildTransfer(
+                "tx-3",
+                listOf(
+                    TransferFileEntity(
+                        transferId = "tx-3",
+                        fileId = "f3",
+                        relativePath = "ok3.txt",
+                        mimeType = "text/plain",
+                        sizeBytes = payload3.size.toLong(),
+                        snapshotPath = snap3.absolutePath,
+                    ),
+                ),
+            ),
+        )
+        val engine = TransferEngine(
+            repo = repo,
+            snapshotter = unlimitedSnapshotter(),
+            connector = onlineConnector(),
+            openInput = { file ->
+                val path = file.snapshotPath
+                    ?: throw FileNotFoundException("No snapshot for ${file.relativePath}")
+                File(path).inputStream()
+            },
+        )
+
+        val first = engine.processNextPending()
+        assertTrue(first is TransferRunOutcome.FAILED)
+        assertEquals(TransferState.FAILED, repo.getById("tx-1-missing")!!.transfer.state)
+
+        // Pause tx-2 before it starts, then verify tx-3 still drains.
+        engine.pauseTransfer("tx-2")
+        assertEquals(TransferState.PAUSED, repo.getById("tx-2")!!.transfer.state)
+
+        val next = engine.processNextPending()
+        assertEquals(TransferRunOutcome.COMPLETED("tx-3", 1, payload3.size.toLong()), next)
+        assertEquals(TransferState.COMPLETED, repo.getById("tx-3")!!.transfer.state)
+        assertEquals(TransferRunOutcome.IDLE, engine.processNextPending())
     }
 
     private class InMemoryStorage : KeyValueStorage {

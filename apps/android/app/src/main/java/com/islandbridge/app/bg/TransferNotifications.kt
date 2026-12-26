@@ -98,19 +98,17 @@ object TransferNotifications {
         } else {
             0
         }
-        val pauseIntent = serviceActionPendingIntent(
+        val pauseIntent = broadcastActionPendingIntent(
             context = context,
             action = TransferForegroundService.ACTION_PAUSE,
             transferId = transferId,
             requestCode = REQ_ACTION_PAUSE,
-            foreground = false,
         )
-        val cancelIntent = serviceActionPendingIntent(
+        val cancelIntent = broadcastActionPendingIntent(
             context = context,
             action = TransferForegroundService.ACTION_CANCEL,
             transferId = transferId,
             requestCode = REQ_ACTION_CANCEL,
-            foreground = false,
         )
         return NotificationCompat.Builder(context, CHANNEL_PROGRESS)
             .setSmallIcon(android.R.drawable.stat_sys_upload)
@@ -275,6 +273,26 @@ object TransferNotifications {
             putExtra(EXTRA_OPEN_TAB, TAB_QUEUE)
         }
         return PendingIntent.getActivity(
+            context,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    private fun broadcastActionPendingIntent(
+        context: Context,
+        action: String,
+        transferId: String?,
+        requestCode: Int,
+    ): PendingIntent {
+        val intent = Intent(context, TransferActionReceiver::class.java).apply {
+            this.action = action
+            if (transferId != null) {
+                putExtra(TransferForegroundService.EXTRA_TRANSFER_ID, transferId)
+            }
+        }
+        return PendingIntent.getBroadcast(
             context,
             requestCode,
             intent,

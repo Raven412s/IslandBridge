@@ -21,6 +21,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.WebSocket
 import java.io.EOFException
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.ConcurrentHashMap
@@ -179,9 +180,10 @@ class TransferEngine(
         val now = clockMs()
         val next = repo.getPending().firstOrNull { item ->
             val state = item.transfer.state
-            (state == TransferState.QUEUED ||
-                state == TransferState.WAITING_DEST ||
-                state == TransferState.TRANSFERRING) &&
+            item.transfer.transferId !in cancelledIds &&
+                (state == TransferState.QUEUED ||
+                    state == TransferState.WAITING_DEST ||
+                    state == TransferState.TRANSFERRING) &&
                 item.transfer.nextRetryAtMs <= now
         } ?: return TransferRunOutcome.IDLE
         return runTransfer(next.transfer.transferId)
@@ -204,6 +206,9 @@ class TransferEngine(
         cancelledIds.add(transferId)
         pausedIds.remove(transferId)
         activeSignals[transferId]?.emit(WaitSignal.Cancelled)
+        snapshotter.deleteTransferSnapshots(transferId)
+        repo.clearSnapshotPaths(transferId)
+        repo.deleteTransfer(transferId)
         try {
             connector.connect()?.first?.cancel(transferId)
         } catch (e: CancellationException) {
@@ -211,9 +216,6 @@ class TransferEngine(
         } catch (_: Exception) {
             // Best-effort remote cancellation; local cleanup always proceeds.
         }
-        snapshotter.deleteTransferSnapshots(transferId)
-        repo.clearSnapshotPaths(transferId)
-        repo.deleteTransfer(transferId)
         if (!wasActive && activeSignals[transferId] == null) {
             cancelledIds.remove(transferId)
         }
@@ -390,10 +392,12 @@ class TransferEngine(
                     var offset = startOffset
 
                     val uploadError = try {
-                        openInput(file).use { input ->
+                        guardSourceAccess(file) { openInput(file) }.use { input ->
                             if (startOffset > 0L) {
                                 try {
-                                    StreamingHasher.updateRange(digest, input, startOffset)
+                                    guardSourceAccess(file) {
+                                        StreamingHasher.updateRange(digest, input, startOffset)
+                                    }
                                 } catch (e: EOFException) {
                                     throw SourceEofException(
                                         e.message ?: "Unexpected EOF for ${file.relativePath} before offset $startOffset",
@@ -407,7 +411,9 @@ class TransferEngine(
                                     return outcomeForControl(transferId, control, signalBox)
                                 }
                                 val targetBytes = minOf(buffer.size.toLong(), file.sizeBytes - offset).toInt()
-                                val filled = readFullyUpTo(input, buffer, targetBytes)
+                                val filled = guardSourceAccess(file) {
+                                    readFullyUpTo(input, buffer, targetBytes)
+                                }
                                 if (filled == 0) {
                                     throw SourceEofException(
                                         "Unexpected EOF for ${file.relativePath} at offset $offset of ${file.sizeBytes}",
@@ -449,6 +455,8 @@ class TransferEngine(
                         throw e
                     } catch (e: ControlInterruptedException) {
                         return outcomeForControl(transferId, e.state, signalBox)
+                    } catch (e: SourceUnavailableException) {
+                        e
                     } catch (e: SourceEofException) {
                         e
                     } catch (e: ApiException) {
@@ -458,10 +466,20 @@ class TransferEngine(
                     }
 
                     if (uploadError != null) {
-                        return if (uploadError is SourceEofException) {
-                            failTransfer(transferId, uploadError.message ?: "Unexpected EOF", deleteSnapshots = false)
-                        } else {
-                            handleTransportOrApiError(transferId, uploadError)
+                        return when (uploadError) {
+                            is SourceUnavailableException -> {
+                                val reason = uploadError.message ?: "Source file unavailable"
+                                repo.updateFileState(transferId, file.fileId, TransferState.FAILED, reason)
+                                failTransfer(transferId, reason, deleteSnapshots = false)
+                            }
+
+                            is SourceEofException -> {
+                                val reason = uploadError.message ?: "Unexpected EOF"
+                                repo.updateFileState(transferId, file.fileId, TransferState.FAILED, reason)
+                                failTransfer(transferId, reason, deleteSnapshots = false)
+                            }
+
+                            else -> handleTransportOrApiError(transferId, uploadError)
                         }
                     }
 
@@ -659,6 +677,20 @@ class TransferEngine(
         }
     }
 
+    private inline fun <T> guardSourceAccess(file: TransferFileEntity, block: () -> T): T = try {
+        block()
+    } catch (e: FileNotFoundException) {
+        throw SourceUnavailableException(
+            e.message?.takeIf { it.isNotBlank() } ?: "Source file not found: ${file.relativePath}",
+            e,
+        )
+    } catch (e: SecurityException) {
+        throw SourceUnavailableException(
+            e.message?.takeIf { it.isNotBlank() } ?: "Permission denied for ${file.relativePath}",
+            e,
+        )
+    }
+
     private fun readFullyUpTo(input: InputStream, buffer: ByteArray, targetBytes: Int): Int {
         var filled = 0
         while (filled < targetBytes) {
@@ -775,6 +807,8 @@ class TransferEngine(
     private class ControlInterruptedException(val state: ControlState) : RuntimeException()
 
     private class SourceEofException(message: String, cause: Throwable? = null) : IOException(message, cause)
+
+    private class SourceUnavailableException(message: String, cause: Throwable) : RuntimeException(message, cause)
 
     private sealed class WaitSignal {
         data object Accepted : WaitSignal()

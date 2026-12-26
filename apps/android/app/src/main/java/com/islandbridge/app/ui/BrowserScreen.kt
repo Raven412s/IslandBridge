@@ -416,6 +416,7 @@ fun BrowserScreen(
 
     fun sendMediaSelection(items: List<MediaItem>, clearAfter: Boolean) {
         if (items.isEmpty()) return
+        val requiresSnapshot = mediaPerm.isPartialOnly
         val paths = TransferEnqueueHelper.deduplicateRelativePaths(items.map { it.name })
         val pending = items.mapIndexed { idx, media ->
             PendingUriItem(
@@ -423,7 +424,7 @@ fun BrowserScreen(
                 relativePath = paths[idx],
                 sizeBytes = media.sizeBytes,
                 mimeType = media.mimeType,
-                requiresSnapshot = false,
+                requiresSnapshot = requiresSnapshot,
             )
         }
         enqueueResolvedItems(
