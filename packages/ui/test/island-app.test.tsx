@@ -895,7 +895,7 @@ describe('IslandApp', () => {
     });
   });
 
-  it('enforces Upload > Media > Device priority in compact pill with switcher and no overlapping glow badge', async () => {
+  it('enforces Upload > Media > Device priority in compact pill with hover media controls and no overlapping glow badge', async () => {
     const activeUpload: TransferRecord = {
       id: 'tx-pri-1',
       deviceId: 'dev-tab-a9',
@@ -943,25 +943,42 @@ describe('IslandApp', () => {
 
     const pill = screen.getByTestId('compact-pill');
 
-    // Scroll down cycles from Upload -> playing Media (no cluttering switcher buttons).
+    // Scroll wheel does not switch views on the closed pill.
     fireEvent.wheel(pill, { deltaY: 100 });
-    expect(await screen.findByText('Opera Video')).toBeInTheDocument();
-
-    // Media transport buttons reveal only on hover.
-    expect(screen.queryByRole('button', { name: 'Pause' })).not.toBeInTheDocument();
-    fireEvent.pointerEnter(pill);
-    expect(await screen.findByRole('button', { name: 'Pause' })).toBeInTheDocument();
-    fireEvent.pointerLeave(pill);
-
-    // Scroll down again cycles from Media -> connected Device.
-    fireEvent.wheel(pill, { deltaY: 100 });
-    expect(await screen.findByText('Tab A9')).toBeInTheDocument();
+    expect(pill).toHaveAttribute('data-mode', 'upload');
+    expect(screen.queryByText('Opera Video')).not.toBeInTheDocument();
 
     // Double-click resets dragged position.
     fireEvent.doubleClick(pill);
     expect(mock.bridge.resetWindowPosition).toHaveBeenCalledTimes(1);
 
-    // A newly arriving upload preempts manual selection back to Upload.
+    // Completing the upload drops priority to playing Media, with hover-only controls.
+    mock.emitTransfer({
+      type: 'completed',
+      transfer: { ...activeUpload, status: 'COMPLETED', bytesReceived: 1000 },
+    });
+    expect(await screen.findByText('Opera Video')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Pause' })).not.toBeInTheDocument();
+    fireEvent.pointerEnter(pill);
+    expect(await screen.findByRole('button', { name: 'Pause' })).toBeInTheDocument();
+    fireEvent.pointerLeave(pill);
+
+    // Pausing media drops priority to connected Device.
+    mock.emitMedia({
+      playing: false,
+      title: 'Opera Video',
+      artist: 'Creator',
+      album: '',
+      sourceApp: 'Opera',
+      positionMs: 10_000,
+      durationMs: 100_000,
+      thumbnailDataUrl: null,
+      canSeek: true,
+      updatedAt: '2026-12-26T10:00:01.000Z',
+    });
+    expect(await screen.findByText('Tab A9')).toBeInTheDocument();
+
+    // A newly arriving upload preempts back to Upload.
     mock.emitTransfer({
       type: 'offer',
       transfer: {

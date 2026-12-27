@@ -4,7 +4,7 @@ import type {
   PairedDevice,
   TransferRecord,
 } from '@islandbridge/shared';
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { edgeArrow, formatBytes } from '../utils/format';
 import {
   IconDevices,
@@ -44,16 +44,8 @@ export function CompactPill({
   onMoveBy,
   onResetPosition,
 }: CompactPillProps) {
-  const [manualSelection, setManualSelection] = useState<{
-    mode: PillMode;
-    forUploadId: string | null;
-  } | null>(null);
   const [hovered, setHovered] = useState(false);
   const [dragging, setDragging] = useState(false);
-
-  const pillRef = useRef<HTMLDivElement | null>(null);
-  const uploadItem = activeOffer ?? activeTransfer;
-  const uploadId = uploadItem?.id ?? null;
 
   const dragStateRef = useRef<{
     pointerId: number;
@@ -65,52 +57,18 @@ export function CompactPill({
   } | null>(null);
   const suppressClickRef = useRef(false);
 
-  const hasUpload = Boolean(uploadItem);
+  const hasUpload = Boolean(activeOffer ?? activeTransfer);
   const hasMedia = Boolean(media.playing && media.title);
   const hasDevice = Boolean(connectedDevice);
 
-  const availableModes: PillMode[] = [];
-  if (hasUpload) availableModes.push('upload');
-  if (hasMedia) availableModes.push('media');
-  if (hasDevice) availableModes.push('device');
-
-  // Strict default priority: Uploads > Media > Connected Device.
-  // Any newly arriving uploadId automatically preempts manual selection on frame 1
-  // with zero post-paint useEffect race.
-  const activeManualMode =
-    manualSelection &&
-    availableModes.includes(manualSelection.mode) &&
-    (uploadId === null || manualSelection.forUploadId === uploadId)
-      ? manualSelection.mode
-      : null;
-
-  const effectiveMode: PillMode | 'idle' = activeManualMode ?? availableModes[0] ?? 'idle';
-
-  const cycleMode = (direction: 1 | -1): void => {
-    if (availableModes.length <= 1) return;
-    const currentIdx = Math.max(0, availableModes.indexOf(effectiveMode as PillMode));
-    const nextIdx = (currentIdx + direction + availableModes.length) % availableModes.length;
-    setManualSelection({ mode: availableModes[nextIdx]!, forUploadId: uploadId });
-  };
-
-  // Keep latest cycleMode/modes accessible to the non-passive wheel listener so
-  // preventDefault() works cleanly in Chromium/Electron without passive warnings.
-  const wheelStateRef = useRef({ count: availableModes.length, cycle: cycleMode });
-  wheelStateRef.current = { count: availableModes.length, cycle: cycleMode };
-
-  useEffect(() => {
-    const el = pillRef.current;
-    if (!el) return;
-    const onNativeWheel = (e: WheelEvent): void => {
-      if (wheelStateRef.current.count <= 1) return;
-      if (Math.abs(e.deltaY) < 4) return;
-      e.preventDefault();
-      e.stopPropagation();
-      wheelStateRef.current.cycle(e.deltaY > 0 ? 1 : -1);
-    };
-    el.addEventListener('wheel', onNativeWheel, { passive: false });
-    return () => el.removeEventListener('wheel', onNativeWheel);
-  }, []);
+  // Strict priority: Uploads > Media > Connected Device.
+  const effectiveMode: PillMode | 'idle' = hasUpload
+    ? 'upload'
+    : hasMedia
+      ? 'media'
+      : hasDevice
+        ? 'device'
+        : 'idle';
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
     if (e.button !== 0 || !onMoveBy) return;
@@ -193,22 +151,11 @@ export function CompactPill({
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
       onToggleExpand();
-    } else if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
-      if (availableModes.length > 1) {
-        e.preventDefault();
-        cycleMode(1);
-      }
-    } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
-      if (availableModes.length > 1) {
-        e.preventDefault();
-        cycleMode(-1);
-      }
     }
   };
 
   return (
     <div
-      ref={pillRef}
       data-testid="compact-pill"
       data-mode={effectiveMode}
       data-idle={effectiveMode === 'idle'}
@@ -233,7 +180,7 @@ export function CompactPill({
       onDoubleClick={handleDoubleClick}
       onKeyDown={handleKeyDown}
     >
-      <div key={effectiveMode} className="ib-pill__left ib-pill__fade">
+      <div className="ib-pill__left">
         {effectiveMode === 'upload' && activeOffer ? (
           <>
             <span className="ib-dot ib-dot--warning" />
@@ -332,18 +279,6 @@ export function CompactPill({
             >
               <IconNext size={11} />
             </button>
-          </div>
-        )}
-
-        {availableModes.length > 1 && (
-          <div className="ib-pill__dots" aria-hidden="true">
-            {availableModes.map((mode) => (
-              <span
-                key={mode}
-                className="ib-pill__mode-dot"
-                data-active={effectiveMode === mode}
-              />
-            ))}
           </div>
         )}
       </div>

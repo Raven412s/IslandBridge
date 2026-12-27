@@ -231,21 +231,8 @@
   flex-shrink: 0;
 }
 
-.ib-pill__fade {
-  animation: ib-fade-in 120ms ease-out;
-}
-
 .ib-content-fade {
   animation: ib-content-in 95ms ease-out;
-}
-
-@keyframes ib-fade-in {
-  from {
-    opacity: 0.45;
-  }
-  to {
-    opacity: 1;
-  }
 }
 
 @keyframes ib-content-in {
@@ -329,28 +316,6 @@
 .ib-icon-btn--pill {
   width: 22px;
   height: 22px;
-}
-
-.ib-pill__dots {
-  display: inline-flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 2.5px;
-  padding-left: 2px;
-}
-
-.ib-pill__mode-dot {
-  width: 3.5px;
-  height: 3.5px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.25);
-  transition: background 140ms ease, height 140ms ease;
-}
-
-.ib-pill__mode-dot[data-active='true'] {
-  background: var(--ib-accent);
-  height: 7px;
 }
 
 .ib-header--draggable {
