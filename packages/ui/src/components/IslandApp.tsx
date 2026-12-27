@@ -1,5 +1,5 @@
 import type { ConflictPolicy, DeviceEdge, PairedDevice } from '@islandbridge/shared';
-import { AnimatePresence, motion, MotionConfig } from 'framer-motion';
+import { AnimatePresence, MotionConfig } from 'framer-motion';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useInteractiveRects } from '../hooks/useInteractiveRects';
 import { useIslandBridge } from '../hooks/useIslandBridge';
@@ -32,13 +32,6 @@ export const IDLE_COLLAPSE_MS = 20_000;
 export interface IslandAppProps {
   idleCollapseMs?: number;
 }
-
-const SPRING = {
-  type: 'spring' as const,
-  stiffness: 420,
-  damping: 34,
-  mass: 0.9,
-};
 
 export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps = {}) {
   const {
@@ -106,13 +99,14 @@ export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps 
         (notesConfig.externalDir && !notesConfig.externalAvailable)),
   );
 
-  const syncInteractiveRects = useInteractiveRects(shellRef, [
+  useInteractiveRects(shellRef, [
     expanded,
     activeTab,
     qrModalOpen,
     Boolean(qrPairedDevice),
     Boolean(incomingOffer),
     Boolean(activeTransfer),
+    Boolean(connectedDevice),
     media.playing,
     media.title,
     transfers.length,
@@ -402,12 +396,9 @@ export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps 
   return (
     <MotionConfig reducedMotion="user">
       <div className="ib-stage">
-        <motion.div
+        <div
           ref={shellRef}
-          layout
-          transition={SPRING}
           className={shellClass}
-          onLayoutAnimationComplete={syncInteractiveRects}
           onPointerMove={resetIdleTimer}
           onPointerDown={resetIdleTimer}
           onClick={resetIdleTimer}
@@ -554,13 +545,9 @@ export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps 
 
               <AnimatePresence>
                 {incomingOffer && (
-                  <motion.div
+                  <div
                     key={`offer-${incomingOffer.id}`}
-                    className="ib-offer-wrap"
-                    initial={{ opacity: 0, y: -6 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -6 }}
-                    transition={{ duration: 0.2 }}
+                    className="ib-offer-wrap ib-content-fade"
                   >
                     <TransferOfferCard
                       transfer={incomingOffer}
@@ -574,7 +561,7 @@ export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps 
                       onAccept={handleAccept}
                       onCancel={handleCancel}
                     />
-                  </motion.div>
+                  </div>
                 )}
               </AnimatePresence>
             </>
@@ -582,7 +569,6 @@ export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps 
             <>
               <div
                 className="ib-header ib-header--draggable"
-                title="Drag to move • Double-click to reset position"
                 onPointerDown={handleHeaderPointerDown}
                 onPointerMove={handleHeaderPointerMove}
                 onPointerUp={handleHeaderPointerUp}
@@ -658,12 +644,7 @@ export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps 
               </div>
 
               <div className="ib-body">
-                <motion.div
-                  key={activeTab}
-                  initial={{ opacity: 0, y: 3 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ duration: 0.12 }}
-                >
+                <div key={activeTab} className="ib-content-fade">
                   {activeTab === 'drops' && (
                     <DropsTab
                       transfers={transfers}
@@ -735,11 +716,11 @@ export function IslandApp({ idleCollapseMs = IDLE_COLLAPSE_MS }: IslandAppProps 
                       onOpenQrModal={openQrModal}
                     />
                   )}
-                </motion.div>
+                </div>
               </div>
             </>
           )}
-        </motion.div>
+        </div>
       </div>
     </MotionConfig>
   );

@@ -44,13 +44,16 @@ export function CompactPill({
   onMoveBy,
   onResetPosition,
 }: CompactPillProps) {
-  const [manualMode, setManualMode] = useState<PillMode | null>(null);
+  const [manualSelection, setManualSelection] = useState<{
+    mode: PillMode;
+    forUploadId: string | null;
+  } | null>(null);
   const [hovered, setHovered] = useState(false);
   const [dragging, setDragging] = useState(false);
 
+  const pillRef = useRef<HTMLDivElement | null>(null);
   const uploadItem = activeOffer ?? activeTransfer;
   const uploadId = uploadItem?.id ?? null;
-  const prevUploadIdRef = useRef<string | null>(uploadId);
 
   const dragStateRef = useRef<{
     pointerId: number;
@@ -62,14 +65,6 @@ export function CompactPill({
   } | null>(null);
   const suppressClickRef = useRef(false);
 
-  // Any newly arriving upload/offer always preempts manual selection (highest priority).
-  useEffect(() => {
-    if (uploadId && uploadId !== prevUploadIdRef.current) {
-      setManualMode(null);
-    }
-    prevUploadIdRef.current = uploadId;
-  }, [uploadId]);
-
   const hasUpload = Boolean(uploadItem);
   const hasMedia = Boolean(media.playing && media.title);
   const hasDevice = Boolean(connectedDevice);
@@ -80,25 +75,42 @@ export function CompactPill({
   if (hasDevice) availableModes.push('device');
 
   // Strict default priority: Uploads > Media > Connected Device.
-  const effectiveMode: PillMode | 'idle' =
-    manualMode && availableModes.includes(manualMode)
-      ? manualMode
-      : availableModes[0] ?? 'idle';
+  // Any newly arriving uploadId automatically preempts manual selection on frame 1
+  // with zero post-paint useEffect race.
+  const activeManualMode =
+    manualSelection &&
+    availableModes.includes(manualSelection.mode) &&
+    (uploadId === null || manualSelection.forUploadId === uploadId)
+      ? manualSelection.mode
+      : null;
+
+  const effectiveMode: PillMode | 'idle' = activeManualMode ?? availableModes[0] ?? 'idle';
 
   const cycleMode = (direction: 1 | -1): void => {
     if (availableModes.length <= 1) return;
     const currentIdx = Math.max(0, availableModes.indexOf(effectiveMode as PillMode));
     const nextIdx = (currentIdx + direction + availableModes.length) % availableModes.length;
-    setManualMode(availableModes[nextIdx]!);
+    setManualSelection({ mode: availableModes[nextIdx]!, forUploadId: uploadId });
   };
 
-  const handleWheel = (e: React.WheelEvent<HTMLDivElement>): void => {
-    if (availableModes.length <= 1) return;
-    if (Math.abs(e.deltaY) < 4) return;
-    e.preventDefault();
-    e.stopPropagation();
-    cycleMode(e.deltaY > 0 ? 1 : -1);
-  };
+  // Keep latest cycleMode/modes accessible to the non-passive wheel listener so
+  // preventDefault() works cleanly in Chromium/Electron without passive warnings.
+  const wheelStateRef = useRef({ count: availableModes.length, cycle: cycleMode });
+  wheelStateRef.current = { count: availableModes.length, cycle: cycleMode };
+
+  useEffect(() => {
+    const el = pillRef.current;
+    if (!el) return;
+    const onNativeWheel = (e: WheelEvent): void => {
+      if (wheelStateRef.current.count <= 1) return;
+      if (Math.abs(e.deltaY) < 4) return;
+      e.preventDefault();
+      e.stopPropagation();
+      wheelStateRef.current.cycle(e.deltaY > 0 ? 1 : -1);
+    };
+    el.addEventListener('wheel', onNativeWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onNativeWheel);
+  }, []);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
     if (e.button !== 0 || !onMoveBy) return;
@@ -196,19 +208,16 @@ export function CompactPill({
 
   return (
     <div
+      ref={pillRef}
       data-testid="compact-pill"
       data-mode={effectiveMode}
+      data-idle={effectiveMode === 'idle'}
       data-hovered={hovered}
       data-dragging={dragging}
       role="button"
       tabIndex={0}
       aria-expanded={expanded}
       aria-label="IslandBridge"
-      title={
-        availableModes.length > 1
-          ? 'Click to open • Scroll to switch view • Drag to move • Double-click to reset'
-          : 'Click to open • Drag to move • Double-click to reset'
-      }
       className="ib-pill"
       onPointerEnter={() => setHovered(true)}
       onPointerLeave={() => {
@@ -220,12 +229,11 @@ export function CompactPill({
       onPointerMove={handlePointerMove}
       onPointerUp={finishDrag}
       onPointerCancel={finishDrag}
-      onWheel={handleWheel}
       onClick={handleClick}
       onDoubleClick={handleDoubleClick}
       onKeyDown={handleKeyDown}
     >
-      <div className="ib-pill__left">
+      <div key={effectiveMode} className="ib-pill__left ib-pill__fade">
         {effectiveMode === 'upload' && activeOffer ? (
           <>
             <span className="ib-dot ib-dot--warning" />
@@ -251,7 +259,7 @@ export function CompactPill({
             ) : (
               <span className="ib-dot ib-dot--success" />
             )}
-            <span className="ib-pill__title ib-pill__title--media">{media.title}</span>
+            <span className="ib-pill__title">{media.title}</span>
           </>
         ) : effectiveMode === 'device' && connectedDevice ? (
           <>

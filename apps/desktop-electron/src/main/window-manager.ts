@@ -10,7 +10,6 @@ export const ISLAND_WINDOW_HEIGHT = 560;
 const WINDOW_MIN_COMPACT_WIDTH = 200;
 const WINDOW_MIN_COMPACT_HEIGHT = 64;
 const WINDOW_FIT_PAD_PX = 24;
-const WINDOW_SHRINK_DELAY_MS = 260;
 const FULLSCREEN_POLL_MS = 2000;
 const MAX_FULLSCREEN_HELPER_RESTARTS = 3;
 
@@ -213,7 +212,6 @@ export class IslandWindowManager {
   private screen: Screen | null = null;
   private interactiveRects: InteractiveRect[] = [];
   private customAnchor: { centerX: number; topY: number } | null = null;
-  private shrinkTimer: ReturnType<typeof setTimeout> | null = null;
   private fullscreenTimer: ReturnType<typeof setInterval> | null = null;
   private fullscreenProc: ChildProcess | null = null;
   private fullscreenStdoutBuffer = '';
@@ -303,7 +301,6 @@ export class IslandWindowManager {
     });
 
     win.on('closed', () => {
-      this.clearShrinkTimer();
       this.stopFullscreenPolling();
       this.win = null;
     });
@@ -431,13 +428,11 @@ export class IslandWindowManager {
       centerX: nextBounds.x + nextBounds.width / 2,
       topY: nextBounds.y,
     };
-    this.clearShrinkTimer();
     win.setBounds(nextBounds);
   }
 
   resetPosition(): void {
     this.customAnchor = null;
-    this.clearShrinkTimer();
     this.repositionTopCenter();
   }
 
@@ -497,7 +492,6 @@ export class IslandWindowManager {
 
   dispose(): void {
     this.disposed = true;
-    this.clearShrinkTimer();
     this.stopFullscreenPolling();
     if (this.screen) {
       this.screen.off('display-metrics-changed', this.onDisplayChanged);
@@ -538,13 +532,6 @@ export class IslandWindowManager {
     win.setBounds(target);
   }
 
-  private clearShrinkTimer(): void {
-    if (this.shrinkTimer !== null) {
-      clearTimeout(this.shrinkTimer);
-      this.shrinkTimer = null;
-    }
-  }
-
   private applyFittedWindowSize(): void {
     const win = this.getWindow();
     if (!win) {
@@ -558,23 +545,12 @@ export class IslandWindowManager {
       current.width === target.width &&
       current.height === target.height
     ) {
-      this.clearShrinkTimer();
       return;
     }
 
-    const growing = target.width > current.width || target.height > current.height;
-    if (growing) {
-      this.clearShrinkTimer();
-      win.setBounds(target);
-      return;
-    }
-
-    this.clearShrinkTimer();
-    this.shrinkTimer = setTimeout(() => {
-      this.shrinkTimer = null;
-      this.repositionTopCenter();
-    }, WINDOW_SHRINK_DELAY_MS);
-    this.shrinkTimer.unref?.();
+    // Layout scaling was removed, so resize the native window immediately in both
+    // directions to prevent stale transparent frames or clipping artifacts.
+    win.setBounds(target);
   }
 
   private syncFullscreenPolling(): void {
