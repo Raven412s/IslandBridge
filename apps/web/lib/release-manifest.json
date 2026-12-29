@@ -1,0 +1,39 @@
+{
+  "version": "0.1.0",
+  "generatedAt": "2026-12-29T05:49:37.156Z",
+  "artifacts": [
+    {
+      "id": "windows-installer",
+      "label": "Windows Installer (NSIS)",
+      "platform": "windows",
+      "fileName": "IslandBridge-Setup-x64.exe",
+      "url": "/downloads/IslandBridge-Setup-x64.exe",
+      "bytes": 2652537,
+      "sizeLabel": "2.53 MB",
+      "sha256": "5c2719a6fb70393a4b5049e5e4986686ee4957b3ca83320f1dfd8d9249154baf",
+      "updatedAt": "2026-12-29T05:49:27.612Z"
+    },
+    {
+      "id": "windows-portable",
+      "label": "Windows Standalone Binary",
+      "platform": "windows",
+      "fileName": "IslandBridge-x64.exe",
+      "url": "/downloads/IslandBridge-x64.exe",
+      "bytes": 7385600,
+      "sizeLabel": "7.04 MB",
+      "sha256": "801118f0dfa8c324b90dfa583d0a8d63ac6030c21af5243eada807bad1447593",
+      "updatedAt": "2026-12-29T05:48:30.544Z"
+    },
+    {
+      "id": "android-apk",
+      "label": "Android Companion APK",
+      "platform": "android",
+      "fileName": "IslandBridge-Android.apk",
+      "url": "/downloads/IslandBridge-Android.apk",
+      "bytes": 21662996,
+      "sizeLabel": "20.7 MB",
+      "sha256": "95a2e64ab99173596e426b2e5b591f04a66cc356f0dfa959b990dd9caa4da768",
+      "updatedAt": "2026-12-26T18:08:51.761Z"
+    }
+  ]
+}
