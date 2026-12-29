@@ -5,7 +5,8 @@
   "type": "module",
   "workspaces": [
     "packages/*",
-    "apps/desktop-electron"
+    "apps/desktop-electron",
+    "apps/desktop-tauri"
   ],
   "scripts": {
     "test": "vitest run",
